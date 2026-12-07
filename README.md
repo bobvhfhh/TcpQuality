@@ -5,7 +5,7 @@ TCP 质量检测脚本，默认检测全国三网运营商节点。
 ## 快速运行
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh)
 ```
 
 探测节点与单线程测速继续使用上游配置。在线报告由本分支提交至 `tcpquality.org`。
