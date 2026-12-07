@@ -575,19 +575,34 @@ node_scope() {
   fi
 }
 
+node_ip_matches_family() {
+  case "$1" in
+    4) is_public_ipv4 "$2" ;;
+    6) is_valid_ipv6 "$2" ;;
+    *) return 1 ;;
+  esac
+}
+
 load_remote_nodes() {
   local scope="${1:-$(node_scope)}"
   local tmp err line type family prov isp host ip port target backup_host backup_ip backup_port backup_target url sep curl_status
+  local default_backup_port loaded=0
   command -v curl &>/dev/null || return 1
-  tmp=$(mktemp)
-  err="${tmp}.err"
   sep="?"
   [[ "$GET_NODES_URL" == *"?"* ]] && sep="&"
   url="${GET_NODES_URL}${sep}format=tsv&scope=${scope}"
-  if ! curl -4 -fsSL --connect-timeout 5 --max-time 30 "$url" > "$tmp" 2>"$err"; then
-    curl_status=$?
-    if ! curl -fsSL --connect-timeout 5 --max-time 30 "$url" > "$tmp" 2>>"$err"; then
-      GET_NODES_LAST_URL="$url"
+  GET_NODES_LAST_URL="$url"
+  GET_NODES_LAST_ERROR=""
+  GET_NODES_LAST_STATUS=""
+  tmp=$(mktemp) || return 1
+  err="${tmp}.err"
+  if curl -4 -fsSL --connect-timeout 5 --max-time 30 "$url" > "$tmp" 2>"$err"; then
+    :
+  else
+    if curl -fsSL --connect-timeout 5 --max-time 30 "$url" > "$tmp" 2>>"$err"; then
+      :
+    else
+      curl_status=$?
       GET_NODES_LAST_ERROR=$(tr '\n' ' ' < "$err" | sed 's/[[:space:]][[:space:]]*/ /g' | cut -c1-240)
       GET_NODES_LAST_STATUS="$curl_status"
       rm -f "$tmp" "$err"
@@ -595,6 +610,7 @@ load_remote_nodes() {
     fi
   fi
   rm -f "$err"
+  GET_NODES_LAST_STATUS=0
 
   if [ "$scope" = "telegram" ]; then
     REMOTE_TELEGRAM_DC_NODES=()
@@ -604,14 +620,34 @@ load_remote_nodes() {
     REMOTE_CERNET_NODES=()
     REMOTE_CERNET2_NODES=()
     REMOTE_TELEGRAM_DC_NODES=()
+    REMOTE_NODES_LOADED=0
   fi
 
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
     line=${line//$'\t'/'|'}
     IFS='|' read -r type family prov isp host ip port target backup_host backup_ip backup_port backup_target <<< "$line"
     [ "$type" = "type" ] && continue
-    [ -n "$ip" ] || continue
-    port=${port:-80}
+    case "$type:$family" in
+      cdn:4|cdn:6) default_backup_port=80 ;;
+      cernet:4|cernet2:6) default_backup_port=443 ;;
+      telegram:4|telegram:6)
+        case "${prov#DC}" in 1|2|3|4|5) ;; *) continue ;; esac
+        default_backup_port=443
+        ;;
+      *) continue ;;
+    esac
+    [ "$scope" != telegram ] || [ "$type" = telegram ] || continue
+    node_ip_matches_family "$family" "$ip" || continue
+    port=$(parse_uint_in_range "${port:-80}" 1 65535) || continue
+    if [ -n "$backup_ip" ] && node_ip_matches_family "$family" "$backup_ip" &&
+       backup_port=$(parse_uint_in_range "${backup_port:-$default_backup_port}" 1 65535); then
+      :
+    else
+      backup_host=""
+      backup_ip=""
+      backup_port=$default_backup_port
+    fi
     case "$type:$family" in
       cdn:4) REMOTE_CDN4_NODES+=("$prov|$isp|$host|$ip|$port|$backup_host|$backup_ip|${backup_port:-80}") ;;
       cdn:6) REMOTE_CDN6_NODES+=("$prov|$isp|$host|$ip|$port|$backup_host|$backup_ip|${backup_port:-80}") ;;
@@ -622,9 +658,15 @@ load_remote_nodes() {
   done < "$tmp"
   rm -f "$tmp"
 
-  if [ "${#REMOTE_CDN4_NODES[@]}" -gt 0 ] || [ "${#REMOTE_CDN6_NODES[@]}" -gt 0 ] ||
-     [ "${#REMOTE_CERNET_NODES[@]}" -gt 0 ] || [ "${#REMOTE_CERNET2_NODES[@]}" -gt 0 ] ||
-     [ "${#REMOTE_TELEGRAM_DC_NODES[@]}" -gt 0 ]; then
+  case "$scope" in
+    v4) loaded=${#REMOTE_CDN4_NODES[@]} ;;
+    v6) loaded=${#REMOTE_CDN6_NODES[@]} ;;
+    cdn) loaded=$((${#REMOTE_CDN4_NODES[@]} + ${#REMOTE_CDN6_NODES[@]})) ;;
+    cernet) loaded=$((${#REMOTE_CERNET_NODES[@]} + ${#REMOTE_CERNET2_NODES[@]})) ;;
+    all) loaded=$((${#REMOTE_CDN4_NODES[@]} + ${#REMOTE_CDN6_NODES[@]} + ${#REMOTE_CERNET_NODES[@]} + ${#REMOTE_CERNET2_NODES[@]})) ;;
+    telegram) loaded=${#REMOTE_TELEGRAM_DC_NODES[@]} ;;
+  esac
+  if [ "$loaded" -gt 0 ]; then
     REMOTE_NODES_LOADED=1
     return 0
   fi
@@ -699,17 +741,17 @@ print_cdn_entries() {
   else
     remote_nodes=("${REMOTE_CDN4_NODES[@]}")
   fi
-  printf "%s\n" "${remote_nodes[@]}"
+  [ "${#remote_nodes[@]}" -eq 0 ] || printf "%s\n" "${remote_nodes[@]}"
 }
 
 print_cernet_entries() {
   local entry prov host fixed_ip port
-  printf "%s\n" "${REMOTE_CERNET_NODES[@]}"
+  [ "${#REMOTE_CERNET_NODES[@]}" -eq 0 ] || printf "%s\n" "${REMOTE_CERNET_NODES[@]}"
 }
 
 print_cernet2_entries() {
   local entry prov host fixed_ip port
-  printf "%s\n" "${REMOTE_CERNET2_NODES[@]}"
+  [ "${#REMOTE_CERNET2_NODES[@]}" -eq 0 ] || printf "%s\n" "${REMOTE_CERNET2_NODES[@]}"
 }
 
 # ===================== 参数与帮助 =====================
@@ -1776,12 +1818,28 @@ is_public_ipv4() {
 
 is_valid_ipv6() {
   local ip="$1"
-  [[ "$ip" =~ : ]] || return 1
-  [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-  case "$ip" in
-    ""|::1|fe80:*|fc00:*|fd00:*|2001:db8:*|::ffff:*|2002:*) return 1 ;;
-  esac
-  return 0
+  awk '
+    {
+      ip = tolower($0)
+      if (ip !~ /:/ || ip !~ /^[0-9a-f:]+$/ || ip ~ /:::/) exit 1
+      compressed = index(ip, "::") > 0
+      rest = ip
+      sub(/::/, "X", rest)
+      if (index(rest, "::") > 0) exit 1
+      if (ip ~ /^:[^:]/ || ip ~ /[^:]:$/) exit 1
+      n = split(ip, parts, ":")
+      groups = 0
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "") continue
+        if (length(parts[i]) > 4) exit 1
+        groups++
+      }
+      if ((compressed && groups >= 8) || (!compressed && groups != 8)) exit 1
+      if (ip ~ /^::/ || ip ~ /^0+:/ || ip ~ /^fe[89ab][0-9a-f]:/ ||
+          ip ~ /^f[cd]/ || ip ~ /^ff/ || ip ~ /^2001:db8:/ || ip ~ /^2002:/) exit 1
+      exit 0
+    }
+  ' <<< "$ip"
 }
 
 get_public_ipv4() {
@@ -2122,7 +2180,22 @@ extract_trace_ips() {
     }
     function public_v6(ip) {
       if (ip !~ /:/ || ip !~ /^[0-9A-Fa-f:]+$/) return 0
-      if (ip ~ /^::1$/ || ip ~ /^fe80:/ || ip ~ /^fc/ || ip ~ /^fd/) return 0
+      if (ip ~ /:::/) return 0
+      compressed = index(ip, "::") > 0
+      rest = ip
+      sub(/::/, "X", rest)
+      if (index(rest, "::") > 0) return 0
+      if (ip ~ /^:[^:]/ || ip ~ /[^:]:$/) return 0
+      n = split(ip, parts6, ":")
+      groups = 0
+      for (k = 1; k <= n; k++) {
+        if (parts6[k] == "") continue
+        if (length(parts6[k]) > 4) return 0
+        groups++
+      }
+      if ((compressed && groups >= 8) || (!compressed && groups != 8)) return 0
+      if (ip ~ /^::/ || ip ~ /^0+:/ || ip ~ /^fe[89ab][0-9a-f]:/ ||
+          ip ~ /^f[cd]/ || ip ~ /^ff/) return 0
       return 1
     }
     /bad integer value|unknown arguments/ { in_usage = 1; next }
@@ -2135,9 +2208,8 @@ extract_trace_ips() {
         gsub(/[^0-9A-Fa-f:.%]/, " ", field)
         count = split(field, tokens, /[[:space:]]+/)
         for (j = 1; j <= count; j++) {
-          token = tokens[j]
+          token = tolower(tokens[j])
           sub(/%.*/, "", token)
-          gsub(/^:+|:+$/, "", token)
           if (public_v4(token)) print token
           else if (public_v6(token)) print token
         }
@@ -2931,6 +3003,7 @@ run_route_mode() {
     done < <(print_cdn_entries "$family")
   done
   wait_for_workers
+  check_worker_results "$(count_results)" "$TOTAL" 回程识别
   show_progress 1
   echo ""
 
@@ -3173,7 +3246,12 @@ wait_route_background() {
     fi
     sleep 0.2
   done
-  wait "$ROUTE_BACKGROUND_PID" 2>/dev/null || true
+  if wait "$ROUTE_BACKGROUND_PID" 2>/dev/null; then
+    :
+  else
+    RESULTS_INCOMPLETE=1
+    echo -e "${YELLOW}[!] 回程识别后台任务异常退出，将保留中间结果${NC}" >&2
+  fi
   check_worker_results "$(count_route_progress)" "$ROUTE_PROGRESS_TOTAL" 回程识别
 }
 

@@ -53,6 +53,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runT
 ```bash
 bash tests/check.sh
 bash tests/test-entry-and-args.sh
+bash tests/test-nodes-and-routes.sh
 ```
 
 测试记录保存在仓库内的 `artifacts/test-runs/`。
