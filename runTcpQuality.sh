@@ -36,13 +36,13 @@ fi
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || printf '.')
 LOCAL_ROOTFS="$SCRIPT_DIR/runTcpQuality-rootfs.sh"
 LOCAL_CORE="$SCRIPT_DIR/runTcpQuality-core.sh"
-ORIGINAL_ARGS=("$@")
 NO_ROOTFS=0
 KEEP_ROOTFS=0
 ROOTFS_DEBUG=0
 ALLOW_SPEEDTEST_STAGED=0
 ROOTFS_DISTRO="${TCPQUALITY_ROOTFS_DISTRO:-debian}"
 ROOTFS_EXTRA_ARGS=()
+ROOTFS_COMMAND=(bash)
 CORE_ARGS=()
 TEMP_DIR=""
 
@@ -64,7 +64,9 @@ EOF
 }
 
 cleanup() {
-  [ -n "${TEMP_DIR:-}" ] && [ -d "$TEMP_DIR" ] && rm -rf -- "$TEMP_DIR"
+  if [ -n "${TEMP_DIR:-}" ] && [ -d "$TEMP_DIR" ]; then
+    rm -rf -- "$TEMP_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -127,18 +129,22 @@ run_core_direct() {
     chmod 0755 "$core"
   fi
   if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
-    exec bash "$core" "${CORE_ARGS[@]}"
+    bash "$core" "${CORE_ARGS[@]}"
+  else
+    bash "$core"
   fi
-  exec bash "$core"
+  exit $?
 }
 
 run_rootfs() {
   local runner="$1"
   shift
   if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
-    exec bash "$runner" "$@" -- "${CORE_ARGS[@]}"
+    "${ROOTFS_COMMAND[@]}" "$runner" "$@" -- "${CORE_ARGS[@]}"
+  else
+    "${ROOTFS_COMMAND[@]}" "$runner" "$@" --
   fi
-  exec bash "$runner" "$@" --
+  exit $?
 }
 
 if [ "$NO_ROOTFS" -eq 1 ] || [ "${TCPQUALITY_INSIDE_ROOTFS:-0}" -eq 1 ]; then
@@ -152,29 +158,12 @@ fi
 
 if [ "$(id -u)" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then
-    TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tcpquality-entry.XXXXXX")
-    temp_entry="$TEMP_DIR/runTcpQuality.sh"
-    cat "$0" > "$temp_entry"
-    chmod 0755 "$temp_entry"
-    if [ "${#ORIGINAL_ARGS[@]}" -gt 0 ]; then
-      exec sudo -E bash -c '
-        dir=$1
-        script=$2
-        shift 2
-        trap "rm -rf -- \"$dir\"" EXIT
-        exec bash "$script" "$@"
-      ' bash "$TEMP_DIR" "$temp_entry" "${ORIGINAL_ARGS[@]}"
-    fi
-    exec sudo -E bash -c '
-      dir=$1
-      script=$2
-      shift 2
-      trap "rm -rf -- \"$dir\"" EXIT
-      exec bash "$script" "$@"
-    ' bash "$TEMP_DIR" "$temp_entry"
+    # 直接提权选定的 runner，保留本地 core/辅助文件，并避免复制流式入口。
+    ROOTFS_COMMAND=(sudo -E bash)
+  else
+    echo "[X] 默认 rootfs 模式需要 root 权限；请使用 root 运行，或加 --no-rootfs 直接运行宿主模式" >&2
+    exit 1
   fi
-  echo "[X] 默认 rootfs 模式需要 root 权限；请使用 root 运行，或加 --no-rootfs 直接运行宿主模式" >&2
-  exit 1
 fi
 
 ROOTFS_EXTRA_ARGS+=(--distro "$ROOTFS_DISTRO")

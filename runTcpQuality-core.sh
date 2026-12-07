@@ -14,7 +14,7 @@ is_nixos() {
 }
 
 bootstrap_nixos_environment() {
-  local arg need_speedtest=0 temp_script
+  local arg need_speedtest=0 temp_script raw_base
   local -a nix_packages
 
   is_nixos || return 0
@@ -37,11 +37,26 @@ bootstrap_nixos_environment() {
     exit 1
   fi
 
-  # 兼容 `bash <(curl ...)`：/dev/fd 路径跨 exec 后可能失效，因此先复制脚本。
+  # 流式入口已经被 Bash 消费，不能再从同一 /dev/fd 复制完整脚本。
   temp_script=$(mktemp /tmp/tcpquality-nixos.XXXXXX.sh)
-  cat "$0" > "$temp_script"
+  TCPQUALITY_NIX_TEMP_SCRIPT="$temp_script"
+  trap 'rm -f -- "$TCPQUALITY_NIX_TEMP_SCRIPT"' EXIT
+  if [ -f "$0" ]; then
+    cat "$0" > "$temp_script"
+  else
+    raw_base="${TCPQUALITY_RAW_BASE:-https://raw.githubusercontent.com/ningyvu/TcpQuality/main}"
+    case "$raw_base" in
+      http://*|https://*) ;;
+      *) raw_base=https://raw.githubusercontent.com/ningyvu/TcpQuality/main ;;
+    esac
+    if ! command -v curl >/dev/null 2>&1; then
+      echo '[X] NixOS 流式入口需要 curl 下载完整 core 脚本。' >&2
+      exit 1
+    fi
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+      "${raw_base%/}/runTcpQuality-core.sh" -o "$temp_script"
+  fi
   chmod 0755 "$temp_script"
-  trap 'rm -f -- "$temp_script"' EXIT
 
   nix_packages=(
     nixpkgs#bash
@@ -67,18 +82,19 @@ bootstrap_nixos_environment() {
   echo '[i] NixOS：正在进入临时 Nix 环境（不会修改 systemPackages）...'
 
   if [ "$(id -u)" -eq 0 ]; then
-    exec env \
+    env \
       TCPQUALITY_NIX_BOOTSTRAPPED=1 \
       TCPQUALITY_NIX_TEMP_SCRIPT="$temp_script" \
       NIXPKGS_ALLOW_UNFREE=1 \
       nix --extra-experimental-features 'nix-command flakes' \
         shell --impure "${nix_packages[@]}" \
         --command bash "$temp_script" "$@"
+    exit $?
   fi
 
   # 先以普通用户构建/进入 nix shell，再只把实际探测进程提权；显式保留
   # Nix shell 生成的 PATH，否则 sudo 的 secure_path 会再次丢失这些工具。
-  exec env NIXPKGS_ALLOW_UNFREE=1 \
+  env NIXPKGS_ALLOW_UNFREE=1 \
     nix --extra-experimental-features 'nix-command flakes' \
       shell --impure "${nix_packages[@]}" \
       --command bash -c '
@@ -96,6 +112,7 @@ bootstrap_nixos_environment() {
           NIXPKGS_ALLOW_UNFREE=1 \
           bash "$1" "${@:2}"
       ' bash "$temp_script" "$@"
+  exit $?
 }
 
 bootstrap_nixos_environment "$@"
@@ -244,7 +261,7 @@ check_traceroute() {
 check_iperf3() {
   check_command iperf3 iperf3 iperf3 iperf3 iperf3 iperf3 iperf3 iperf3
   check_command jq jq jq jq jq jq jq jq
-  check_command ss ss iproute2 iproute2 iproute2 iproute2 iproute2 iproute2
+  check_command ss ss iproute2 iproute iproute iproute2 iproute2 iproute2
 }
 
 check_nexttrace() {
@@ -703,6 +720,15 @@ TcpQuality 节点 TCP 丢包探测脚本
 用法:
   bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) [选项]
 
+入口选项（由 runTcpQuality.sh 处理）:
+  --no-rootfs       直接在宿主环境运行 core，默认使用临时 Debian rootfs
+  --rootfs-distro NAME
+                    选择 debian 或 alpine，默认 debian
+  --debug-rootfs    保留临时 rootfs，便于调试
+  --allow-speedtest-staged
+                    允许三段限速测速修改宿主 qdisc/ifb
+  --rootfs-help     显示 rootfs 运行器帮助
+
 NixOS:
   脚本会自动通过 nix shell 提供运行依赖，不会写入 environment.systemPackages。
   使用 --speedtest/--only-speedtest 时会通过 curl --resolve 固定 TOS IP 做单线程测速。
@@ -767,6 +793,17 @@ NixOS:
 EOF
 }
 
+parse_uint_in_range() {
+  local value="$1" minimum="$2" maximum="$3"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  # 先去掉前导零并限制位数，避免整数溢出和后续 Bash 算术的八进制解释。
+  value="${value#"${value%%[!0]*}"}"
+  value=${value:-0}
+  [ "${#value}" -le "${#maximum}" ] &&
+    [ "$value" -ge "$minimum" ] && [ "$value" -le "$maximum" ] || return 1
+  printf '%s\n' "$value"
+}
+
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -775,28 +812,25 @@ parse_args() {
         exit 0
         ;;
       -c|--count)
-        if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -lt 1 ] || [ "$2" -gt "$MAX_PACKETS" ]; then
+        if ! PACKETS=$(parse_uint_in_range "${2:-}" 1 "$MAX_PACKETS"); then
           echo -e "${RED}[X] 发包数必须是 1-${MAX_PACKETS} 之间的整数${NC}" >&2
           exit 1
         fi
-        PACKETS="$2"
         COUNT_EXPLICIT=1
         shift 2
         ;;
       -s|--size)
-        if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -gt 65535 ]; then
+        if ! PACKET_SIZE_OVERRIDE=$(parse_uint_in_range "${2:-}" 0 65535); then
           echo -e "${RED}[X] 包长必须是 0-65535 之间的整数（单位 B）${NC}" >&2
           exit 1
         fi
-        PACKET_SIZE_OVERRIDE="$2"
         shift 2
         ;;
       -p|--parallel)
-        if [ -z "${2:-}" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ "$2" -lt 1 ] || [ "$2" -gt 31 ]; then
+        if ! PARALLEL=$(parse_uint_in_range "${2:-}" 1 31); then
           echo -e "${RED}[X] 并行节点数必须是 1-31 之间的整数${NC}" >&2
           exit 1
         fi
-        PARALLEL="$2"
         PARALLEL_EXPLICIT=1
         shift 2
         ;;
