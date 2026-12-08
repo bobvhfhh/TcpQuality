@@ -780,6 +780,7 @@ NixOS:
   -c, --count NUM   设置每节点发包数，范围 1-${MAX_PACKETS}，默认 ${PACKETS}
   -s, --size NUM    指定 IP 包总长度（单位 B），0 为标准无负载 SYN；默认 0
                      小于协议头部的数值按最小头部长度发送
+                     三网、教育网和国际 SYN 使用此值；IPv4 大包使用独立包长策略
   -p, --parallel NUM
                      设置并行节点数上限，范围 1-31，默认按可用内存自动选择
                      低内存时也会调低手动设置的上限
@@ -1097,9 +1098,35 @@ apply_auto_parallel() {
 
 # A worker can exit without producing a result (e.g. OOM/signal). Count live
 # jobs rather than result files, and wake as soon as any worker finishes.
+wait_for_worker_pid() {
+  local pid="$1" status=0
+  wait "$pid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    RESULTS_INCOMPLETE=1
+    echo -e "${YELLOW}[!] 后台任务 $pid 异常退出（状态 $status），将保留中间结果${NC}" >&2
+  fi
+  return 0
+}
+
 wait_for_one_worker() {
-  if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
-    wait -n || true
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    local finished_pid=""
+    if ! wait -n -p finished_pid; then
+      [ -z "${finished_pid:-}" ] || wait_for_worker_pid "$finished_pid"
+    fi
+    # -p 能区分真实的退出 127 和无任务，也能取回 jobs 已移除的完成项。
+    [ -n "${finished_pid:-}" ]
+  elif (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+    local pending running pid
+    pending=$(jobs -p)
+    if ! wait -n; then
+      # wait -n 的 127 也可能表示没有仍在运行的子进程；逐个读取已知 PID 的真实状态。
+      running=$(jobs -pr)
+      for pid in $pending; do
+        case " ${running//$'\n'/ } " in *" $pid "*) continue ;; esac
+        wait_for_worker_pid "$pid"
+      done
+    fi
   else
     sleep 0.2
   fi
@@ -1114,18 +1141,25 @@ wait_for_worker_slot() {
     read -r -a workers <<< "${running//$'\n'/ }"
     [ "${#workers[@]}" -ge "$limit" ] || return 0
     [ "$show" -eq 0 ] || show_progress
-    wait_for_one_worker
+    wait_for_one_worker || true
   done
 }
 
 wait_for_workers() {
-  local show="${1:-1}" running
+  local show="${1:-1}" running pid
   while :; do
     running=$(jobs -pr)
     [ -n "$running" ] || break
     [ "$show" -eq 0 ] || show_progress
-    wait_for_one_worker
+    wait_for_one_worker || true
   done
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    while wait_for_one_worker; do :; done
+  else
+    for pid in $(jobs -p); do
+      wait_for_worker_pid "$pid"
+    done
+  fi
   wait
 }
 
@@ -1175,7 +1209,7 @@ count_results() {
       find "$RESULT_DIR" -type f \( -name 'route4_[0-9]*' -o -name 'route6_[0-9]*' \) 2>/dev/null | wc -l | tr -d ' '
     fi
   else
-    find "$RESULT_DIR" -maxdepth 1 -type f \( -name 'cdn4_[0-9]*' -o -name 'cdn6_[0-9]*' -o -name 'large4_[0-9]*' -o -name 'cernet_[0-9]*' -o -name 'cernet2_[0-9]*' \) 2>/dev/null | wc -l | tr -d ' '
+    find "$RESULT_DIR" -maxdepth 1 -type f -size +0c \( -name 'cdn4_[0-9]*' -o -name 'cdn6_[0-9]*' -o -name 'large4_[0-9]*' -o -name 'cernet_[0-9]*' -o -name 'cernet2_[0-9]*' \) 2>/dev/null | wc -l | tr -d ' '
   fi
 }
 
@@ -3348,6 +3382,7 @@ nping_matching_min_rtt() {
       time_s = line
       sub(/^[^(]*\(/, "", time_s)
       sub(/s\).*/, "", time_s)
+      if (time_s !~ /^[0-9]+([.][0-9]+)?$/) return 0
       body = line
       sub(/^.* TCP /, "", body)
       sub(/^\[/, "", body)
@@ -3491,11 +3526,11 @@ probe_target() {
     fi
   fi
   for ((i = 1; i <= PACKETS; i++)); do
-    if [ "$group" = "cdn4" ] || [ "$group" = "cdn6" ] ||
+    if [ -n "$PACKET_SIZE_OVERRIDE" ]; then
+      packet_size="$PACKET_SIZE_OVERRIDE"
+    elif [ "$group" = "cdn4" ] || [ "$group" = "cdn6" ] ||
        [ "$group" = "cernet" ] || [ "$group" = "cernet2" ]; then
       packet_size="$header_size"
-    elif [ -n "$PACKET_SIZE_OVERRIDE" ]; then
-      packet_size="$PACKET_SIZE_OVERRIDE"
     elif [ "$large_packet_mode" -eq 1 ]; then
       remaining=$((PACKETS - i + 1))
       big_remaining=$((large_big_target - large_big_used))
@@ -3542,7 +3577,7 @@ probe_target() {
       one_rtt=""
     fi
 
-    if { ! [[ "$one_sent" =~ ^[0-9]+$ ]] || [ "$one_sent" -ne 1 ] || ! [[ "$one_rcvd" =~ ^[0-9]+$ ]] || [ "$one_rcvd" -eq 0 ]; } &&
+    if { [ "$nping_rc" -ne 0 ] || ! [[ "$one_sent" =~ ^[0-9]+$ ]] || [ "$one_sent" -ne 1 ] || ! [[ "$one_rcvd" =~ ^[0-9]+$ ]] || [ "$one_rcvd" -eq 0 ]; } &&
        [ "$family" = "6" ] && [ "$nping_use_l2" -eq 0 ] && [ "$nping_l2_failed" -eq 0 ]; then
       if [ "$nping_l2_ready" -eq 0 ]; then
         if route_data=$(get_ipv6_route "$ip"); then
@@ -3583,7 +3618,7 @@ probe_target() {
       fi
     fi
 
-    if ! [[ "$one_sent" =~ ^[0-9]+$ ]] || [ "$one_sent" -ne 1 ] || ! [[ "$one_rcvd" =~ ^[0-9]+$ ]]; then
+    if [ "$nping_rc" -ne 0 ] || ! [[ "$one_sent" =~ ^[0-9]+$ ]] || [ "$one_sent" -ne 1 ] || ! [[ "$one_rcvd" =~ ^[0-9]+$ ]]; then
       if [ "$DEBUG_MODE" -eq 1 ]; then
         printf "%s\n" "$raw" > "${RESULT_DIR}/nping_error_${group}_${idx}_${label}_${i}.log"
         printf "%s|%s|%s|%s|%s|%s|%s|%s\n" "$group" "$idx" "$label" "$i" "$prov" "$isp" "$host" "$ip" >> "${RESULT_DIR}/nping_error_meta.txt"
@@ -3633,8 +3668,8 @@ combine_probe_results() {
     return
   fi
   local sent=$((psent + bsent)) rcv=$((prcv + brcv)) loss lat
-  loss=$(awk -v a="$ploss" -v b="$bloss" 'BEGIN { printf "%.2f", (a + b) / 2 }')
-  lat=$(awk -v a="$plat" -v b="$blat" 'BEGIN { if (a > 0 && b > 0) printf "%.3f", (a + b) / 2; else if (a > 0) printf "%.3f", a; else printf "%.3f", b }')
+  loss=$(awk -v sent="$sent" -v rcv="$rcv" 'BEGIN { if (sent > 0) printf "%.2f", (sent - rcv) * 100 / sent; else print "100.00" }')
+  lat=$(awk -v a="$plat" -v na="$prcv" -v b="$blat" -v nb="$brcv" 'BEGIN { if (na + nb > 0) printf "%.3f", (a * na + b * nb) / (na + nb); else print "0" }')
   echo "OK|$pp|$pi|$ph|$pip|$sent|$rcv|$loss|$lat"
 }
 
@@ -3650,7 +3685,7 @@ test_one() {
     backup_result=$(probe_target "$group" "$family" "$prov" "$isp" "$backup_host" "$backup_ip" "$backup_port" "$idx" backup)
     IFS='|' read -r b_status _ _ _ _ _ _ b_loss _ <<< "$backup_result"
     if [ "$DEBUG_MODE" -eq 1 ]; then
-      printf "%s|%s|%s|%s|%s|%s|%s|%s\n" "$group" "$idx" "$prov" "$isp" "$p_loss" "$backup_host" "$backup_ip" "$backup_result" >> "${RESULT_DIR}/backup_retry_meta.txt"
+      printf "%s|%s|%s|%s|%s|%s|%s|%s\n" "$group" "$idx" "$prov" "$isp" "$p_loss" "$backup_host" "$backup_ip" "$backup_result" >> "${RESULT_DIR}/backup_retry_meta.txt" || true
     fi
     if [ "$p_status" != "OK" ] || awk -v loss="$p_loss" 'BEGIN { exit !(loss + 0 >= 100) }'; then
       printf "%s\n" "$backup_result" > "$outfile"
@@ -3698,12 +3733,12 @@ ipv6_nping_precheck() {
 
   source_port=$(nping_random_source_port)
   tcp_seq=$(nping_random_seq)
-  raw=$(nping -6 --tcp -p 443 -g "$source_port" --seq "$tcp_seq" --flags syn -c "$IPV6_NPING_PRECHECK_PACKETS" "$ip" 2>&1 || true)
+  raw=$(nping -6 -v2 --tcp -p 443 -g "$source_port" --seq "$tcp_seq" --flags syn -c "$IPV6_NPING_PRECHECK_PACKETS" "$ip" 2>&1 || true)
   sent=$(printf "%s\n" "$raw" | sed -nE 's/.*sent:[[:space:]]*([0-9]+).*/\1/p' | head -1)
   rcv=$(printf "%s\n" "$raw" | sed -nE 's/.*Rcvd:[[:space:]]*([0-9]+).*/\1/p' | head -1)
-  if [[ "$rcv" =~ ^[0-9]+$ ]] && [ "$rcv" -gt 0 ] && ! nping_matching_min_rtt "$raw" >/dev/null; then
+  if [[ "$rcv" =~ ^[0-9]+$ ]] && [ "$rcv" -gt 0 ] && ! nping_matching_min_rtt "$raw" "$tcp_seq" >/dev/null; then
     if [ "$DEBUG_MODE" -eq 1 ]; then
-      printf "%s\n" "$raw" > "${RESULT_DIR}/nping_mismatch_ipv6_precheck.log"
+      printf "%s\n" "$raw" > "${RESULT_DIR}/nping_mismatch_ipv6_precheck.log" || true
     fi
     rcv=0
   fi

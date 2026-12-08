@@ -25,7 +25,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 
 - `-h`、`--help`：显示帮助信息并退出。
 - `-c NUM`、`--count NUM`：设置每个节点的发包数量，范围 1-600，默认 25。
-- `-s NUM`、`--size NUM`：指定 IP 包总长度，范围 0-65535，单位为 B；默认 `0`，表示标准无负载 SYN，过小的数值按协议最小头部发送。
+- `-s NUM`、`--size NUM`：指定三网、教育网和国际 TCP SYN 探测的 IP 包总长度，范围 0-65535，单位为 B；默认 `0`，表示标准无负载 SYN，过小的数值按协议最小头部发送。IPv4 大包回程使用独立的包长策略。
 - `-p NUM`、`--parallel NUM`：设置并行节点数上限，范围 1-31，默认根据可用内存自动选择；内存不足时会调低手动指定的上限。
 - `-v4`、`--v4`：仅探测 IPv4。
 - `-v6`、`--v6`：仅探测 IPv6。
@@ -44,19 +44,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 
 普通三网测试会使用同一批节点额外识别 UDP 回程线路，并在终端和在线报告的“UDP回程”中显示 IPv4/IPv6 线路；不探测 UDP 延迟或丢包率。UDP 线路识别会增加测试时间，中间节点不响应时线路可能显示 `Hidden`。
 
+IPv4 大包预检使用 1200 B 报文；通过预检后，各节点约四分之三的探测使用 900–1200 B，其余使用 120、240 或 480 B，发包数由 `-c` 设置。显式 `-s` 的普通探测包长与这套策略分别生效。
+
+nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。Bash 5.1 及以上会完整核对后台任务退出状态；任务异常退出或结果文件为空时，会提示任务未完成并保留中间结果。
+
 国际节点的每个 iPerf 测试默认最多重试 10 次，主节点和备用节点共用 45 秒尝试预算；连续 5 个端口拒绝连接或网络不可达时提前结束当前节点。可通过 `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` 设置 1–600 秒。DNS 解析耗时可能额外超出预算；没有 `timeout` 命令时，单次 iPerf 运行可能超过剩余预算。缩短预算可能使较慢或临时繁忙的节点显示失败。
 
 ## 本地检查
 
-在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数和依赖分支，无需 root、真实网络或 rootfs：
+在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测和并发分支，无需 root、真实网络或 rootfs：
 
 ```bash
 bash tests/check.sh
 bash tests/test-entry-and-args.sh
 bash tests/test-nodes-and-routes.sh
+bash tests/test-probes-and-workers.sh
 ```
 
-测试记录保存在仓库内的 `artifacts/test-runs/`。
+测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测测试默认使用 `artifacts/tmp/test-runs/`。
 
 ## 许可证
 
