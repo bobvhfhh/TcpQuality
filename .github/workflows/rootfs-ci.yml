@@ -12,7 +12,23 @@ on:
       - tcpquality-retrans-skb.bt
       - runTcpQuality-rootfs.sh
       - runTcpQuality-core.sh
+      - runTcpQuality-beta.sh
       - runTcpQuality.sh
+      - tests/**
+  pull_request:
+    branches: [main, v1beta]
+    paths:
+      - .github/actions/build-rootfs/action.yml
+      - .github/workflows/rootfs-ci.yml
+      - .github/workflows/rootfs-release.yml
+      - tcpquality-tcpinfo.c
+      - tcpquality-retrans-seq.bt
+      - tcpquality-retrans-skb.bt
+      - runTcpQuality-rootfs.sh
+      - runTcpQuality-core.sh
+      - runTcpQuality-beta.sh
+      - runTcpQuality.sh
+      - tests/**
   workflow_dispatch:
 
 permissions:
@@ -30,4 +46,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
       - name: Validate Bash syntax
-        run: bash -n runTcpQuality.sh runTcpQuality-rootfs.sh runTcpQuality-core.sh
+        run: bash tests/check.sh
+      - name: Run offline regression tests
+        run: |
+          set -Eeuo pipefail
+          for script in tests/test-*.sh; do
+            bash "$script"
+          done

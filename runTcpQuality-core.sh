@@ -106,6 +106,10 @@ bootstrap_nixos_environment() {
           "TCPQUALITY_REPORT_API=${TCPQUALITY_REPORT_API:-}" \
           "TCPQUALITY_ROUTE_ASN_API=${TCPQUALITY_ROUTE_ASN_API:-}" \
           "TCPQUALITY_RANK_SESSION_API=${TCPQUALITY_RANK_SESSION_API:-}" \
+          "TCPQUALITY_INTERNATIONAL_MAX_IPS=${TCPQUALITY_INTERNATIONAL_MAX_IPS:-}" \
+          "TCPQUALITY_INTERNATIONAL_IPERF_SECONDS=${TCPQUALITY_INTERNATIONAL_IPERF_SECONDS:-}" \
+          "TCPQUALITY_INTERNATIONAL_IPERF_RATE=${TCPQUALITY_INTERNATIONAL_IPERF_RATE:-}" \
+          "TCPQUALITY_INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS=${TCPQUALITY_INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS:-}" \
           "TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS=${TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS:-}" \
           TCPQUALITY_NIX_BOOTSTRAPPED=1 \
           "TCPQUALITY_NIX_TEMP_SCRIPT=$1" \
@@ -359,6 +363,7 @@ RANK_SESSION_STARTED_AT=""
 RANK_SESSION_EXPIRES_AT=""
 RANK_SESSION_IP4=""
 RESULTS_INCOMPLETE=0
+WORKER_PIDS=()
 RESULT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tcpquality-results.XXXXXX")
 cleanup_result_dir() {
   local exit_status=$?
@@ -760,7 +765,7 @@ show_help() {
 TcpQuality 节点 TCP 丢包探测脚本
 
 用法:
-  bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) [选项]
+  bash runTcpQuality.sh [选项]
 
 入口选项（由 runTcpQuality.sh 处理）:
   --no-rootfs       直接在宿主环境运行 core，默认使用临时 Debian rootfs
@@ -768,7 +773,8 @@ TcpQuality 节点 TCP 丢包探测脚本
                     选择 debian 或 alpine，默认 debian
   --debug-rootfs    保留临时 rootfs，便于调试
   --allow-speedtest-staged
-                    允许三段限速测速修改宿主 qdisc/ifb
+                    保留的 rootfs 透传选项；当前 core 不提供三段限速测速
+                    普通单线程测速使用 curl，不修改 qdisc/ifb
   --rootfs-help     显示 rootfs 运行器帮助
 
 NixOS:
@@ -809,10 +815,10 @@ NixOS:
   --debug 还会保存国际互联目标的候选 IP、HTTP 状态、边缘和缓存信息。
 
 示例:
-  bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) -c 100
-  bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) -bj -v4 --cernet
-  bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) --route --debug
-  bash <(curl -sL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh) --speedtest
+  bash runTcpQuality.sh -c 100
+  bash runTcpQuality.sh -bj -v4 --cernet
+  bash runTcpQuality.sh --route --debug
+  bash runTcpQuality.sh --speedtest
 
 依赖:
   - nping: 随 nmap 安装
@@ -1099,8 +1105,13 @@ apply_auto_parallel() {
 # A worker can exit without producing a result (e.g. OOM/signal). Count live
 # jobs rather than result files, and wake as soon as any worker finishes.
 wait_for_worker_pid() {
-  local pid="$1" status=0
+  local pid="$1" status=0 tracked_pid
+  local -a remaining=()
   wait "$pid" || status=$?
+  for tracked_pid in "${WORKER_PIDS[@]}"; do
+    [ "$tracked_pid" = "$pid" ] || remaining+=("$tracked_pid")
+  done
+  WORKER_PIDS=("${remaining[@]}")
   if [ "$status" -ne 0 ]; then
     RESULTS_INCOMPLETE=1
     echo -e "${YELLOW}[!] 后台任务 $pid 异常退出（状态 $status），将保留中间结果${NC}" >&2
@@ -1111,24 +1122,27 @@ wait_for_worker_pid() {
 wait_for_one_worker() {
   if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
     local finished_pid=""
-    if ! wait -n -p finished_pid; then
-      [ -z "${finished_pid:-}" ] || wait_for_worker_pid "$finished_pid"
-    fi
+    wait -n -p finished_pid || true
+    [ -z "${finished_pid:-}" ] || wait_for_worker_pid "$finished_pid"
     # -p 能区分真实的退出 127 和无任务，也能取回 jobs 已移除的完成项。
     [ -n "${finished_pid:-}" ]
-  elif (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+  else
     local pending running pid
     pending=$(jobs -p)
-    if ! wait -n; then
-      # wait -n 的 127 也可能表示没有仍在运行的子进程；逐个读取已知 PID 的真实状态。
-      running=$(jobs -pr)
-      for pid in $pending; do
-        case " ${running//$'\n'/ } " in *" $pid "*) continue ;; esac
-        wait_for_worker_pid "$pid"
-      done
+    for pid in $pending; do
+      case " ${WORKER_PIDS[*]} " in *" $pid "*) ;; *) WORKER_PIDS+=("$pid") ;; esac
+    done
+    if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+      wait -n || true
+    else
+      sleep 0.2
     fi
-  else
-    sleep 0.2
+    # jobs 可能已移除交错完成的任务；启动时记录的 PID 仍可读取真实退出状态。
+    running=$(jobs -pr)
+    for pid in "${WORKER_PIDS[@]}"; do
+      case " ${running//$'\n'/ } " in *" $pid "*) continue ;; esac
+      wait_for_worker_pid "$pid"
+    done
   fi
 }
 
@@ -1160,6 +1174,9 @@ wait_for_workers() {
       wait_for_worker_pid "$pid"
     done
   fi
+  for pid in "${WORKER_PIDS[@]}"; do
+    wait_for_worker_pid "$pid"
+  done
   wait
 }
 
@@ -3089,6 +3106,7 @@ run_route_mode() {
       wait_for_worker_slot "$route_parallel"
       port=${port:-80}
       route_trace_one "$family" "$protocol" "$prov" "$isp" "$host" "$idx" "$port" "$fixed_ip" "$prefix" &
+      WORKER_PIDS+=("$!")
       show_progress
     done < <(print_cdn_entries "$family")
   done
@@ -3162,6 +3180,7 @@ collect_route_labels() {
     idx=$((idx + 1))
     wait_for_worker_slot "$route_parallel" 0
     route_trace_one "$family" "$route_protocol" "$prov" "$isp" "$host" "$idx" "$port" "$fixed_ip" "$prefix" "$packet_length" &
+    WORKER_PIDS+=("$!")
   done < <(print_cdn_entries "$family")
   wait_for_workers 0
 
@@ -3227,6 +3246,7 @@ collect_education_route_labels() {
       idx=$((idx + 1))
       wait_for_worker_slot "$route_parallel" 0
       route_trace_one "$family" tcp "$prov" "教育网" "$host" "$idx" "$port" "$fixed_ip" "$prefix" &
+      WORKER_PIDS+=("$!")
     done < <(print_cernet2_entries)
   else
     while IFS='|' read -r prov host fixed_ip port backup_host backup_ip backup_port; do
@@ -3235,6 +3255,7 @@ collect_education_route_labels() {
       idx=$((idx + 1))
       wait_for_worker_slot "$route_parallel" 0
       route_trace_one "$family" tcp "$prov" "教育网" "$host" "$idx" "$port" "$fixed_ip" "$prefix" &
+      WORKER_PIDS+=("$!")
     done < <(print_cernet_entries)
   fi
   wait_for_workers 0
@@ -4288,6 +4309,7 @@ run_international_tests() {
         idx=$((idx + 1))
         wait_for_worker_slot
         international_latency_test_one "$idx" "$family" "$direction" "$row_key" "$region" "$label" "$host" "$port" "$v6_port" "$fallback_host" "$fallback_port" "$fallback_v6_host" "$fallback_v6_port" &
+        WORKER_PIDS+=("$!")
         show_progress
       done
       wait_for_workers
@@ -4303,6 +4325,7 @@ run_international_tests() {
     idx=$((idx + 1))
     wait_for_worker_slot
     international_test_one "$idx" "$category" "$name" "Website" "$domain" "${path:-}" &
+    WORKER_PIDS+=("$!")
     show_progress
   done
 
@@ -4312,6 +4335,7 @@ run_international_tests() {
       idx=$((idx + 1))
       wait_for_worker_slot
       international_test_one "$idx" "$category" "$name" "$provider" "$domain" "${path:-}" &
+      WORKER_PIDS+=("$!")
       show_progress
   done
 
@@ -4328,6 +4352,7 @@ run_international_tests() {
       idx=$((idx + 1))
       wait_for_worker_slot
       international_telegram_dc_test_one "$idx" "$family" "$dc_id" "$target_ip" "$target_port" &
+      WORKER_PIDS+=("$!")
       show_progress
     done
   done
@@ -7535,6 +7560,7 @@ main() {
         idx=$((idx + 1))
         wait_for_worker_slot
         test_one "cdn${family}" "$family" "$prov" "$isp" "$host" "$idx" "$fixed_ip" "$port" "$backup_host" "$backup_ip" "${backup_port:-80}" &
+        WORKER_PIDS+=("$!")
         show_progress
       done < <(print_cdn_entries "$family")
     done
@@ -7546,6 +7572,7 @@ main() {
       idx=$((idx + 1))
       wait_for_worker_slot
       test_large_one "large4" 4 "$prov" "$isp" "$host" "$idx" "$fixed_ip" "$port" "$backup_host" "$backup_ip" "${backup_port:-80}" &
+      WORKER_PIDS+=("$!")
       show_progress
     done < <(print_cdn_entries 4)
   fi
@@ -7556,6 +7583,7 @@ main() {
       idx=$((idx + 1))
       wait_for_worker_slot
       test_one "cernet" 4 "$prov" "教育网" "$host" "$idx" "$fixed_ip" "$port" "$backup_host" "$backup_ip" "${backup_port:-443}" &
+      WORKER_PIDS+=("$!")
       show_progress
     done < <(print_cernet_entries)
   fi
@@ -7566,6 +7594,7 @@ main() {
       idx=$((idx + 1))
       wait_for_worker_slot
       test_one "cernet2" 6 "$prov" "教育网" "$host" "$idx" "$fixed_ip" "$port" "$backup_host" "$backup_ip" "${backup_port:-443}" &
+      WORKER_PIDS+=("$!")
       show_progress
     done < <(print_cernet2_entries)
   fi

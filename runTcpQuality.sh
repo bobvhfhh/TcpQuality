@@ -56,7 +56,8 @@ usage() {
   --rootfs-distro NAME rootfs 类型：debian 或 alpine，默认 debian
   --debug-rootfs       保留临时 rootfs，便于调试
   --allow-speedtest-staged
-                       允许北京三段限速测速修改宿主 qdisc/ifb
+                       保留的 rootfs 透传选项；当前 core 不提供三段限速测速
+                       普通单线程测速使用 curl，不修改 qdisc/ifb
 
 主脚本参数:
   其余参数会原样透传给 runTcpQuality-core.sh。例如 -v4、--intl、--all。

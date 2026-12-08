@@ -141,7 +141,7 @@ static int tcpquality_unmark_socket(int fd) {
 }
 
 static void tcpquality_write_snapshot(int fd) {
-  struct tcp_info info;
+  struct tcp_info info = {0};
   socklen_t info_length = sizeof(info);
   char line[256];
   int line_length;
@@ -179,9 +179,9 @@ int connect(int fd, const struct sockaddr *address, socklen_t address_len) {
   }
   result = tcpquality_real_connect(fd, address, address_len);
   saved_errno = errno;
-  if (tcpquality_is_target(address, address_len) &&
-      (result == 0 || saved_errno == EINPROGRESS || saved_errno == EALREADY ||
-       saved_errno == EISCONN)) {
+  if ((result == 0 || saved_errno == EINPROGRESS || saved_errno == EALREADY ||
+       saved_errno == EISCONN) &&
+      tcpquality_is_target(address, address_len)) {
     tcpquality_mark_socket(fd);
   }
   errno = saved_errno;

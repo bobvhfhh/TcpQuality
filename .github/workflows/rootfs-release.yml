@@ -21,15 +21,31 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: rootfs-release-${{ github.ref_name }}
-  cancel-in-progress: true
+  group: rootfs-release
+  cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Validate scripts and offline regressions
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Validate Bash syntax
+        run: bash tests/check.sh
+      - name: Run offline regression tests
+        run: |
+          set -Eeuo pipefail
+          for script in tests/test-*.sh; do
+            bash "$script"
+          done
+
   prepare:
     name: Select release channel
+    needs: validate
     runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.release.outputs.release_tag }}
@@ -121,6 +137,8 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, build]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
       ALIAS_TAG: ${{ needs.prepare.outputs.alias_tag }}
@@ -146,7 +164,7 @@ jobs:
             for format in gz xz; do
               file="dist/tcpquality-rootfs-${arch}.tar.${format}"
               test -s "$file"
-              sha256sum "$file"
+              (cd dist && sha256sum -c "${file#dist/}.sha256")
             done
           done
           amd64_xz_file=tcpquality-rootfs-amd64.tar.xz
@@ -204,6 +222,19 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -Eeuo pipefail
+          tag_status=0
+          git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null || tag_status=$?
+          case "$tag_status" in
+            2) ;;
+            0)
+              echo "Tag $RELEASE_TAG already exists; use a new immutable tag." >&2
+              exit 1
+              ;;
+            *)
+              echo "Unable to check remote tag $RELEASE_TAG (status $tag_status)." >&2
+              exit "$tag_status"
+              ;;
+          esac
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; use a new immutable tag." >&2
             exit 1

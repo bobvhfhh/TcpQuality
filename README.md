@@ -5,7 +5,8 @@ TCP 质量检测脚本，默认检测全国三网运营商节点。
 ## 快速运行
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh)
+TCPQUALITY_RAW_BASE=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main \
+  bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh)
 ```
 
 探测节点与单线程测速继续使用上游配置。在线报告由本分支提交至 `tcpquality.org`。
@@ -13,7 +14,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 
 ## 支持参数
 
-默认入口先进入临时 Debian rootfs。以下入口参数由 `runTcpQuality.sh` 处理：
+默认入口先进入临时 Debian rootfs，使用 `v1.latest` 稳定通道；beta 入口选择 `v1beta.latest`。可用 `TCPQUALITY_ROOTFS_RELEASE_TAG` 指定通道或不可变版本，用 `TCPQUALITY_ROOTFS_GITHUB_REPOSITORY` 指定 rootfs Release 仓库（默认 `ibsgss/TcpQuality`）。以下入口参数由 `runTcpQuality.sh` 处理：
 
 - `--no-rootfs`：直接在宿主环境运行检测 core。
 - `--rootfs-distro NAME`：选择 `debian` 或 `alpine`，默认 `debian`。
@@ -46,9 +47,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 
 IPv4 大包预检使用 1200 B 报文；通过预检后，各节点约四分之三的探测使用 900–1200 B，其余使用 120、240 或 480 B，发包数由 `-c` 设置。显式 `-s` 的普通探测包长与这套策略分别生效。
 
-nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。Bash 5.1 及以上会完整核对后台任务退出状态；任务异常退出或结果文件为空时，会提示任务未完成并保留中间结果。
+nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。后台任务会核对退出状态，Bash 5.1 以下的回退分支也会保留已完成任务的状态；任务异常退出或结果文件为空时，会提示任务未完成并保留中间结果。
 
 国际节点 iPerf3 的每个节点/协议/方向最多尝试 10 次，主节点和备用节点各自计数，共用默认 45 秒尝试预算；连续 5 个端口拒绝连接时提前结束当前节点，网络不可达时立即结束当前节点。可通过 `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` 设置 1–600 秒。iPerf3 或 timeout 退出码为 124、137 时，本次尝试判为失败，即使 JSON 已包含连接信息或 RTT；未成功且仍有预算时继续重试或切换备用节点。DNS 解析耗时可能额外超出预算；没有 `timeout` 命令时，单次 iPerf 运行可能超过剩余预算。
+
+以下国际互联设置同时适用于宿主运行和默认 rootfs 运行：
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `TCPQUALITY_INTERNATIONAL_MAX_IPS` | `2` | 每个域名最多探测的 IPv4 地址数 |
+| `TCPQUALITY_INTERNATIONAL_IPERF_SECONDS` | `5` | 每次 iPerf3 测试秒数 |
+| `TCPQUALITY_INTERNATIONAL_IPERF_RATE` | `1M` | iPerf3 目标速率 |
+| `TCPQUALITY_INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS` | `5000` | iPerf3 连接超时，单位毫秒 |
+| `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` | `45` | 主备节点共用尝试预算，范围 1–600 秒 |
 
 国内 TOS 和 Apple IPv6 测速节点支持 CRLF 与末行无换行的 TSV。TOS 节点使用公网 IPv4 校验，跳过非法地址、私网地址及不匹配的地址族；Apple IPv6 沿用现有 IPv6 地址校验。
 
@@ -56,7 +67,7 @@ nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路�
 
 ## 本地检查
 
-在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测、并发、国际互联、单线程测速、报告诊断包凭证过滤和 rootfs 清理分支，无需 root、真实网络或 rootfs：
+在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测、并发、国际互联、单线程测速、报告诊断包凭证过滤、rootfs 清理、发布产物校验和旧版 Bash 等待分支，无需 root、真实网络或 rootfs：
 
 ```bash
 bash tests/check.sh
@@ -65,9 +76,15 @@ bash tests/test-nodes-and-routes.sh
 bash tests/test-probes-and-workers.sh
 bash tests/test-international-and-speedtest.sh
 bash tests/test-report-upload-and-rootfs-cleanup.sh
+bash tests/test-ci-and-portability.sh
+bash tests/test-tcpinfo.sh
 ```
 
 测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测及国际互联/测速测试默认使用 `artifacts/tmp/test-runs/`。
+
+`test-ci-and-portability.sh` 在本机 Bash 中模拟旧版本的分支选择；`test-tcpinfo.sh` 需要 Linux 和 GCC 12 及以上，编译并装载真实 preload 库，通过系统调用桩检查完整/短 TCP_INFO 回复与失败处理；非 Linux 或没有 GCC 时显示 `SKIP`。旧内核未返回的 TCP_INFO 尾部字段按零处理。
+
+CI 在 `main`、`v1beta` 的 push 和 PR 上检查所有生产/测试 Shell 脚本并运行上述离线回归。rootfs 发布也以这些检查通过为前提；两个分支共用发布队列，发布前核对构建产物的 SHA256，并拒绝复用已有不可变 Git 标签。发布写权限仅授予最终发布 job。
 
 ## 许可证
 

@@ -13,10 +13,10 @@
  * copies char cb[48] to a temporary stack array and can end that array's
  * lifetime before the derived tcp_skb_cb pointer is read, producing valid
  * trace records with seq/end_seq equal to zero.  On Linux kernels using the
- * current sk_buff layout, cb starts at byte 40: the first union is 24 bytes,
- * followed by sk (8 bytes) and tstamp (8 bytes).  The shell-side validator
- * rejects the trace if a kernel has a different layout, so it can never
- * replace TCP_INFO with an invalid zero-sequence result.
+ * current 64-bit sk_buff layout, cb starts at byte 40: the first union is
+ * 24 bytes, followed by sk (8 bytes) and tstamp (8 bytes).  The shell-side
+ * validator rejects empty sequence ranges and zero or excessive aggregate
+ * counts before choosing the trace instead of TCP_INFO.
  *
  * Keep the tracepoint fields limited to the long-lived fields.  Some kernels
  * do not expose the newer `err` field, while skbaddr/skaddr and the address

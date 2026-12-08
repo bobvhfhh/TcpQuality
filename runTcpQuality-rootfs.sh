@@ -17,7 +17,7 @@ ALLOW_SPEEDTEST=0
 ROOTFS_URL="${TCPQUALITY_ROOTFS_URL:-}"
 ROOTFS_SHA256="${TCPQUALITY_ROOTFS_SHA256:-}"
 DEBIAN_SUITE="${TCPQUALITY_DEBIAN_SUITE:-bookworm}"
-ROOTFS_RELEASE_TAG="${TCPQUALITY_ROOTFS_RELEASE_TAG:-v1beta.latest}"
+ROOTFS_RELEASE_TAG="${TCPQUALITY_ROOTFS_RELEASE_TAG:-v1.latest}"
 ROOTFS_SOURCE="${TCPQUALITY_ROOTFS_SOURCE:-}"
 ROOTFS_SOURCE_ORDER="${TCPQUALITY_ROOTFS_SOURCE_ORDER:-github ibsgss}"
 ROOTFS_GITHUB_REPOSITORY="${TCPQUALITY_ROOTFS_GITHUB_REPOSITORY:-ibsgss/TcpQuality}"
@@ -53,13 +53,14 @@ usage() {
   环境变量 TCPQUALITY_ROOTFS_SOURCE=github|ibsgss|docker 可强制下载源
   --output DIR            保存 CSV/调试压缩包，默认宿主机 /tmp
   --keep                  保留本次创建的临时 rootfs，便于调试
-  --allow-speedtest       允许北京三段限速测速修改宿主 qdisc/ifb（高风险，默认禁止）
+  --allow-speedtest       保留的兼容选项；当前 core 不提供三段限速测速
+                         普通单线程测速使用 curl，不修改 qdisc/ifb
   -h, --help              显示帮助
 
 示例:
   sudo ./runTcpQuality-rootfs.sh -- -v4 --intl
   sudo ./runTcpQuality-rootfs.sh --distro alpine -- -v4 -c 5
-  sudo ./runTcpQuality-rootfs.sh --allow-speedtest -- --all
+  sudo ./runTcpQuality-rootfs.sh -- --all
 
 注意:
   --rootfs 指定的已有 rootfs 会安装依赖并更新 resolv.conf，不是只读使用。
@@ -1217,6 +1218,8 @@ for env_name in \
   TCPQUALITY_TCP_INFO TCPQUALITY_TCP_INFO_PRELOAD TCPQUALITY_RETRANS_TRACE \
   TCPQUALITY_RETRANS_TRACE_SCRIPT TCPQUALITY_RETRANS_TRACE_FALLBACK_SCRIPT \
   TCPQUALITY_BPFTRACE_BTF \
+  TCPQUALITY_INTERNATIONAL_MAX_IPS TCPQUALITY_INTERNATIONAL_IPERF_SECONDS \
+  TCPQUALITY_INTERNATIONAL_IPERF_RATE TCPQUALITY_INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS \
   TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS \
   HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
   http_proxy https_proxy no_proxy all_proxy; do
