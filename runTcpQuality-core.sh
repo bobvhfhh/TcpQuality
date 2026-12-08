@@ -1258,7 +1258,7 @@ count_international_progress() {
   find "$RESULT_DIR" -maxdepth 1 -type f \( \
     -name 'internet_[0-9]*' \
     -o -name 'international_latency_[46]_[a-z]*_[0-9]*' \
-  \) ! -name '*.debug' ! -name '*.http' 2>/dev/null | wc -l | tr -d ' '
+  \) ! -name '*.debug' ! -name '*.http' ! -name '*.ips' 2>/dev/null | wc -l | tr -d ' '
 }
 
 count_selected_cdn_nodes() {
@@ -3324,6 +3324,8 @@ start_route_background() {
   local udp_route_labels_v4="${11:-}" udp_route_labels_v6="${12:-}"
   [ "$ROUTE_PROGRESS_TOTAL" -gt 0 ] || return 0
   (
+    RESULTS_INCOMPLETE=0
+    WORKER_PIDS=()
     if [ "$include_cdn" -eq 1 ] && [ "$has_v4" -eq 1 ]; then
       collect_route_labels 4 "$route_labels_v4"
     fi
@@ -3345,6 +3347,8 @@ start_route_background() {
     if [ "$include_edu" -eq 1 ] && [ "$has_v6" -eq 1 ] && [ -n "$edu_route_labels_v6" ]; then
       collect_education_route_labels 6 "$edu_route_labels_v6"
     fi
+    # worker 的等待发生在本子 shell 中，通过阶段退出状态传回父流程。
+    [ "$RESULTS_INCOMPLETE" -eq 0 ]
   ) >"$RESULT_DIR/route.log" 2>&1 &
   ROUTE_BACKGROUND_PID=$!
 }
@@ -3845,8 +3849,17 @@ export -f is_public_ipv4
 export RESULT_DIR PACKETS PACKET_SIZES PACKET_SIZE_OVERRIDE LARGE_PACKET_SIZES IPV6_NPING_FORCE_L2
 
 # ===================== 国际互联 TCP ping =====================
+international_ipv4_web_enabled() {
+  ipv4_available || return 1
+  [ "$ONLY_IPV6" -eq 0 ] || [ "$ONLY_IPV4" -eq 1 ]
+}
+
 international_task_count() {
-  printf '%s' "$((${#INTERNATIONAL_SITE_TARGETS[@]} + ${#INTERNATIONAL_CDN_TARGETS[@]} + ${#INTERNATIONAL_TELEGRAM_DC_TARGETS[@]} * $(international_latency_family_count)))"
+  local web_tasks=0
+  if international_ipv4_web_enabled; then
+    web_tasks=$((${#INTERNATIONAL_SITE_TARGETS[@]} + ${#INTERNATIONAL_CDN_TARGETS[@]}))
+  fi
+  printf '%s' "$((web_tasks + ${#INTERNATIONAL_TELEGRAM_DC_TARGETS[@]} * $(international_latency_family_count)))"
 }
 
 international_latency_families() {
@@ -3882,15 +3895,61 @@ international_total_task_count() {
   printf '%s' "$(($(international_task_count) + $(international_latency_task_count)))"
 }
 
+ss_remote_endpoint_awk() {
+  cat <<'AWK'
+    function normalized_address(address, halves, left, right, nl, nr, count, i, result, group, octets, tail) {
+      address = tolower(address)
+      if (index(address, ":") == 0) return address
+      # IPv4 嵌入形式先转为两个十六进制组，再统一展开 IPv6。
+      if (index(address, ".") > 0) {
+        tail = address
+        sub(/^.*:/, "", tail)
+        if (split(tail, octets, /[.]/) != 4) return ""
+        for (i = 1; i <= 4; i++)
+          if (octets[i] !~ /^[0-9]+$/ || octets[i] + 0 > 255) return ""
+        sub(/[^:]+$/, sprintf("%x:%x", octets[1] * 256 + octets[2], octets[3] * 256 + octets[4]), address)
+      }
+      count = split(address, halves, "::")
+      if (count > 2) return ""
+      nl = (halves[1] == "" ? 0 : split(halves[1], left, ":"))
+      nr = (count == 1 || halves[2] == "" ? 0 : split(halves[2], right, ":"))
+      if ((count == 1 && nl != 8) || (count == 2 && nl + nr >= 8)) return ""
+      result = ""
+      for (i = 1; i <= 8; i++) {
+        if (i <= nl) group = left[i]
+        else if (i > 8 - nr) group = right[i - (8 - nr)]
+        else group = "0"
+        if (group !~ /^[0-9a-f]+$/ || length(group) > 4) return ""
+        result = result substr("0000", 1, 4 - length(group)) group
+      }
+      return result
+    }
+    function remote_endpoint() {
+      if ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/) return $4
+      if ($2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/) return $5
+      return ""
+    }
+    function remote_matches(endpoint, address, endpoint_port) {
+      if (endpoint !~ /:[0-9]+$/) return 0
+      endpoint_port = endpoint
+      sub(/^.*:/, "", endpoint_port)
+      address = endpoint
+      sub(/:[0-9]+$/, "", address)
+      sub(/^\[/, "", address)
+      sub(/\]$/, "", address)
+      return target_address != "" && endpoint_port == target_port && normalized_address(address) == target_address
+    }
+AWK
+}
+
 tcp_info_rtt_ms() {
   local ip="$1" port="$2"
   command -v ss >/dev/null 2>&1 || return 1
-  ss -tinp 2>/dev/null | awk -v ip="$ip" -v port="$port" '
-    function is_remote(line) {
-      return index(line, ip ":" port) || index(line, "[" ip "]:" port)
-    }
-    is_remote($0) {
-      matched = 1
+  ss -tinp 2>/dev/null | awk -v ip="$ip" -v target_port="$port" '
+    '"$(ss_remote_endpoint_awk)"'
+    BEGIN { target_address = normalized_address(ip) }
+    remote_endpoint() != "" {
+      matched = remote_matches(remote_endpoint())
       next
     }
     matched && $0 ~ /^[[:space:]]/ && $0 ~ /rtt:/ {
@@ -4297,7 +4356,10 @@ run_international_tests() {
   mapfile -t latency_families < <(international_latency_families)
   total=$(international_total_task_count)
   INTERNATIONAL_PROGRESS_TOTAL="$total"
-  [ "$total" -gt 0 ] || return 0
+  if [ "$total" -eq 0 ]; then
+    echo -e "${DIM}[i] 所选 IP 版本没有可执行的国际互联任务，已跳过国际互联${NC}" >&2
+    return 0
+  fi
   check_iperf3
 
   # 每个节点分别执行上传和下载；每个方向内再分别测试 IPv4/IPv6。
@@ -4320,24 +4382,26 @@ run_international_tests() {
   # iPerf3 延迟结果使用独立的文件名前缀；网站/CDN 结果必须从 internet_1
   # 连续编号，否则追加的节点任务会导致后半段 CDN 被展示和上传逻辑跳过。
   idx=0
-  for entry in "${INTERNATIONAL_SITE_TARGETS[@]}"; do
-    IFS='|' read -r name domain path <<< "$entry"
-    idx=$((idx + 1))
-    wait_for_worker_slot
-    international_test_one "$idx" "$category" "$name" "Website" "$domain" "${path:-}" &
-    WORKER_PIDS+=("$!")
-    show_progress
-  done
+  if international_ipv4_web_enabled; then
+    for entry in "${INTERNATIONAL_SITE_TARGETS[@]}"; do
+      IFS='|' read -r name domain path <<< "$entry"
+      idx=$((idx + 1))
+      wait_for_worker_slot
+      international_test_one "$idx" "$category" "$name" "Website" "$domain" "${path:-}" &
+      WORKER_PIDS+=("$!")
+      show_progress
+    done
 
-  category="CDN"
-  for entry in "${INTERNATIONAL_CDN_TARGETS[@]}"; do
+    category="CDN"
+    for entry in "${INTERNATIONAL_CDN_TARGETS[@]}"; do
       IFS='|' read -r name provider domain path <<< "$entry"
       idx=$((idx + 1))
       wait_for_worker_slot
       international_test_one "$idx" "$category" "$name" "$provider" "$domain" "${path:-}" &
       WORKER_PIDS+=("$!")
       show_progress
-  done
+    done
+  fi
 
   for family in "${latency_families[@]}"; do
     for entry in "${INTERNATIONAL_TELEGRAM_DC_TARGETS[@]}"; do
@@ -5182,8 +5246,9 @@ speedtest_tcp_info_ss_snapshot() {
   command -v ss >/dev/null 2>&1 || return 1
   ss_output=$(ss -tinp -n "$family_flag" state established 2>/dev/null || true)
   [ -n "$ss_output" ] || return 1
-  printf '%s\n' "$ss_output" | awk -v target="$server_ip" '
-    BEGIN { target_is_v6 = (index(target, ":") > 0) }
+  printf '%s\n' "$ss_output" | awk -v target="$server_ip" -v target_port=443 '
+    '"$(ss_remote_endpoint_awk)"'
+    BEGIN { target_address = normalized_address(target) }
     function field_value(line, name, i, token, fields, count) {
       count = split(line, fields, /[[:space:]]+/)
       for (i = 1; i <= count; i++) {
@@ -5207,22 +5272,8 @@ speedtest_tcp_info_ss_snapshot() {
       # ss may omit retrans:0/0 when this connection has not retransmitted.
       return 0
     }
-    $1 == "ESTAB" {
-      if (target_is_v6) {
-        waiting = (index($0, "[" target "]:443") > 0)
-      } else {
-        waiting = (index($0, target ":443") > 0)
-      }
-      next
-    }
-    # `ss ... state established` omits the state column on some iproute2
-    # versions, leaving Recv-Q/Send-Q as fields 1/2. Handle that form too.
-    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-      if (target_is_v6) {
-        waiting = (index($0, "[" target "]:443") > 0)
-      } else {
-        waiting = (index($0, target ":443") > 0)
-      }
+    remote_endpoint() != "" {
+      waiting = remote_matches(remote_endpoint())
       next
     }
     waiting && ($0 ~ /(^|[[:space:]])data_segs_out:[0-9]+([[:space:]]|$)/ ||
@@ -5817,7 +5868,7 @@ speedtest_run_probe() {
     printf 'Build connection cost: -1 ms\nTls handshake cost: -1 ms\n' >> "$output_file"
     : > "${output_file}.err"
     speedtest_write_probe_meta "$output_file" "$probe_type" "$server_ip" 2 failed failed -1 -1
-    printf 'failed|0|-1|-1'
+    printf 'failed|0|-1|-1|%s|%s' "$SPEEDTEST_RANK_ELIGIBLE" "$SPEEDTEST_RANK_DISABLED_REASON"
     return 0
   fi
 
@@ -6086,8 +6137,17 @@ speedtest_run_probe() {
   # CSV/SVG 的现有兼容层会将连接/TLS字段除以 2；连接耗时保持旧兼容口径，
   # TLS 耗时保留原始 curl 值，使报告中的 TLS 延迟显示为握手耗时的一半。
   [[ "$display_connect_ms" =~ ^[0-9]+$ ]] && display_connect_ms=$((display_connect_ms * 2))
-  printf '%s|%s|%s|%s' "${result:-failed}" "$retrans" "$display_connect_ms" "$display_tls_ms"
+  printf '%s|%s|%s|%s|%s|%s' "${result:-failed}" "$retrans" "$display_connect_ms" "$display_tls_ms" \
+    "$SPEEDTEST_RANK_ELIGIBLE" "$SPEEDTEST_RANK_DISABLED_REASON"
   return 0
+}
+
+speedtest_merge_rank_status() {
+  # probe 在命令替换中运行；将其资格合并到父流程，首次禁用后保持禁用。
+  if [ "$SPEEDTEST_RANK_ELIGIBLE" -eq 1 ] && [ "${1:-0}" != 1 ]; then
+    SPEEDTEST_RANK_ELIGIBLE=0
+    SPEEDTEST_RANK_DISABLED_REASON="${2:-probe_rank_status_missing}"
+  fi
 }
 
 speedtest_applecdn_timeout() {
@@ -6779,6 +6839,7 @@ speedtest_add_ipv6_unavailable_row() {
 collect_speedtest_results() {
   local group group_region rate label carrier workdir result_file index candidate server_id city candidate_region
   local upload upload_retrans upload_connect upload_tls download download_retrans download_connect download_tls done total offset ipv4_groups apple_steps apple_ipv6_steps
+  local probe_rank_eligible probe_rank_reason
   local carriers=(电信 联通 移动)
   local carrier_values=()
   offset=${SPEEDTEST_PROGRESS_OFFSET:-0}
@@ -6901,8 +6962,10 @@ collect_speedtest_results() {
       SPEEDTEST_TOS_REGION="$candidate_region"
       speedtest_set_selected "$carrier" "$server_id" "$city"
 
-      IFS='|' read -r download download_retrans download_connect download_tls <<<"$(speedtest_run_probe download "$result_file.download" "$server_id")"
-      IFS='|' read -r upload upload_retrans upload_connect upload_tls <<<"$(speedtest_run_probe upload "$result_file.upload" "$server_id")"
+      IFS='|' read -r download download_retrans download_connect download_tls probe_rank_eligible probe_rank_reason <<<"$(speedtest_run_probe download "$result_file.download" "$server_id")"
+      speedtest_merge_rank_status "$probe_rank_eligible" "$probe_rank_reason"
+      IFS='|' read -r upload upload_retrans upload_connect upload_tls probe_rank_eligible probe_rank_reason <<<"$(speedtest_run_probe upload "$result_file.upload" "$server_id")"
+      speedtest_merge_rank_status "$probe_rank_eligible" "$probe_rank_reason"
 
       [ "$download" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "download" "$server_id" "$city" "$result_file.download"
       [ "$upload" = "failed" ] && speedtest_record_failure_debug "$label" "$carrier" "upload" "$server_id" "$city" "$result_file.upload"
@@ -7049,7 +7112,7 @@ start_speedtest_background() {
 }
 
 wait_speedtest_background() {
-  local progress done total
+  local progress done total status=0
   [ -n "${SPEEDTEST_BACKGROUND_PID:-}" ] || return 0
   while kill -0 "$SPEEDTEST_BACKGROUND_PID" 2>/dev/null; do
     if [ "${MULTI_PROGRESS_MODE:-0}" -eq 1 ]; then
@@ -7068,7 +7131,11 @@ wait_speedtest_background() {
     fi
     sleep 0.2
   done
-  wait "$SPEEDTEST_BACKGROUND_PID" 2>/dev/null || true
+  wait "$SPEEDTEST_BACKGROUND_PID" 2>/dev/null || status=$?
+  if [ "$status" -ne 0 ]; then
+    RESULTS_INCOMPLETE=1
+    echo -e "${YELLOW}[!] 测速后台任务异常退出（状态 $status），将保留中间结果${NC}" >&2
+  fi
   speedtest_load_background_state || true
   [ "${MULTI_PROGRESS_MODE:-0}" -eq 1 ] || echo
 }
@@ -7435,10 +7502,6 @@ main() {
     test_edu=0
     INTERNATIONAL_ENABLED=0
   fi
-  if [ "$want_ipv4" -eq 0 ] || [ "$ipv4_enabled" -eq 0 ]; then
-    INTERNATIONAL_ENABLED=0
-  fi
-
   local cdn_node_count cernet_node_count cernet2_node_count
   local cdn4_node_count cdn6_node_count
   cdn4_node_count=$(count_cdn_nodes 4)
@@ -7480,13 +7543,21 @@ main() {
   if [ "$want_ipv6" -eq 0 ]; then
     echo -e "${DIM}[i] 已按参数跳过 IPv6${NC}"
   fi
-  if [ "$TOTAL" -eq 0 ]; then
-    echo -e "${RED}[X] 没有可执行的探测任务${NC}"
-    exit 1
-  fi
   if [ "$INTERNATIONAL_ENABLED" -eq 1 ]; then
     [ "$COUNT_EXPLICIT" -eq 1 ] && INTERNATIONAL_PACKETS="$PACKETS"
     INTERNATIONAL_PROGRESS_TOTAL=$(international_total_task_count)
+    if [ "$INTERNATIONAL_PROGRESS_TOTAL" -eq 0 ]; then
+      INTERNATIONAL_ENABLED=0
+      echo -e "${DIM}[i] 所选 IP 版本没有可执行的国际互联任务，已跳过国际互联${NC}" >&2
+    fi
+  fi
+  if [ "$TOTAL" -eq 0 ] && [ "$INTERNATIONAL_ENABLED" -ne 1 ]; then
+    if [ "$INTL_REQUESTED" -eq 1 ] && [ "$ONLY_IPV6" -eq 1 ] &&
+       [ "$ONLY_IPV4" -eq 0 ] && [ "$ipv6_enabled" -eq 0 ]; then
+      return 0
+    fi
+    echo -e "${RED}[X] 没有可执行的探测任务${NC}"
+    exit 1
   fi
   local family entry prov isp host fixed_ip port backup_host backup_ip backup_port
   local -a families=()

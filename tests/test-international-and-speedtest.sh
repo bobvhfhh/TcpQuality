@@ -331,6 +331,336 @@ test_speedtest_csv_partial_failure() {
   assert_equal "$(cat "$R4_CASE_DIR/report.csv")" '三网单线程速度,AppleCDN,Apple IPv4,Apple IPv4,,,FAIL,failed,-,8.0,,,10,20,30,40'
 }
 
+setup_rank_counter_case() {
+  load_core
+  # core 运行时未启用 nounset；保留相同选项以执行完整 probe 输出路径。
+  set +u
+  SPEEDTEST_DOMESTIC_ONLY=0
+  SPEEDTEST_RANK_ELIGIBLE=1
+  SPEEDTEST_RANK_DISABLED_REASON=''
+  SPEEDTEST_STATE_FILE="$RESULT_DIR/speedtest.state"
+  RANK_SESSION_API=https://rank.example/session
+  SPEEDTEST_TOS_TIMEOUT=1
+  SPEEDTEST_TOS_NETWORK=public
+  DEBUG_MODE=0
+  uname() { printf 'Linux\n'; }
+  require_raw_socket_privilege() { :; }
+  check_curl() { :; }
+  speedtest_dependencies_ready() { return 0; }
+  load_remote_speedtest_nodes() { return 0; }
+  ensure_public_ips_for_rank() { :; }
+  install_speedtest_counter_dependency() { :; }
+  iptables() { :; }
+  ip() { printf 'default via 1.0.0.1 dev fixture\n'; }
+  request_rank_session() {
+    RANK_SESSION_ID=session-test
+    RANK_SESSION_TOKEN=rank-test-token
+    RANK_SESSION_STARTED_AT=start
+    RANK_SESSION_EXPIRES_AT=expires
+    RANK_SESSION_IP4=1.0.0.1
+  }
+  speedtest_applecdn_tests_enabled() { return 1; }
+  speedtest_applecdn6_tests_enabled() { return 1; }
+  speedtest_ipv4_selected() { return 0; }
+  speedtest_group_count() { printf 1; }
+  speedtest_group_specs() { printf 'IPv4|cn-beijing|1\n'; }
+  speedtest_pick_candidate() { printf '8.8.8.8|北京|cn-beijing'; }
+  speedtest_show_progress() { :; }
+  speedtest_cleanup() { :; }
+  speedtest_tos_bucket_host() { printf 'bucket.example'; }
+  speedtest_tos_object_size_bytes() { printf 1000; }
+  speedtest_tos_upload_key() { printf 'test-key'; }
+  speedtest_tos_delete_object() { :; }
+  speedtest_zero_stream() { :; }
+  speedtest_counter_start() {
+    local probe=0
+    [ ! -f "$R4_CASE_DIR/counter.calls" ] || read -r probe < "$R4_CASE_DIR/counter.calls"
+    probe=$((probe + 1))
+    printf '%s\n' "$probe" > "$R4_CASE_DIR/counter.calls"
+    printf '%s|%s|%s\n' "$probe" "$SPEEDTEST_RANK_ELIGIBLE" "$SPEEDTEST_RANK_DISABLED_REASON" >> "$R4_CASE_DIR/counter.parentstate"
+    printf '0\n' > "$R4_CASE_DIR/counter.phase"
+    [ "$R7_COUNTER_MODE:$probe" != unavailable:1 ]
+  }
+  speedtest_counter_bytes() {
+    local probe phase
+    read -r probe < "$R4_CASE_DIR/counter.calls"
+    read -r phase < "$R4_CASE_DIR/counter.phase"
+    printf '%s\n' "$((phase + 1))" > "$R4_CASE_DIR/counter.phase"
+    case "$R7_COUNTER_MODE:$probe:$phase" in
+      read_failed:1:1) printf -- '-' ;;
+      zero:1:*) printf 100 ;;
+      *) printf '%s' "$((100 + phase * 1000))" ;;
+    esac
+  }
+  speedtest_counter_packets() { printf 10; }
+  speedtest_counter_stop_current() { :; }
+  speedtest_net_bytes() { printf 100; }
+  speedtest_retrans_count() { printf 0; }
+  speedtest_tcp_info_monitor_start() { return 1; }
+  speedtest_tcp_info_monitor_stop() { :; }
+  speedtest_retrans_trace_start() { return 1; }
+  speedtest_retrans_trace_stop() { :; }
+  speedtest_write_probe_meta() { :; }
+  curl() { printf '200|1000|1000|1000|1000|0.001|0.002|0.003|0.004|0.005|0.100|8.8.8.8'; }
+}
+
+assert_rank_counter_result() {
+  R7_COUNTER_MODE="$1"
+  local expected="$2" reason="$3" rank
+  setup_rank_counter_case
+  collect_speedtest_results > "$R4_CASE_DIR/collect.log" 2>&1
+  assert_equal "$SPEEDTEST_RANK_ELIGIBLE" "$expected"
+  assert_equal "$SPEEDTEST_RANK_DISABLED_REASON" "$reason"
+  assert_equal "$(cat "$R4_CASE_DIR/counter.calls")" 6
+  assert_equal "$(sed -n '2p' "$R4_CASE_DIR/counter.parentstate")" "2|$expected|$reason"
+  rank=$(sed -n 's/^RANK\t//p' "$SPEEDTEST_STATE_FILE")
+  assert_equal "$(printf '%s' "$rank" | cut -d'|' -f6)" "$expected"
+  assert_equal "$(printf '%s' "$rank" | cut -d'|' -f7)" "$reason"
+  if [ "$expected" -eq 0 ]; then
+    assert_equal "$RANK_SESSION_ID/$RANK_SESSION_TOKEN/$RANK_SESSION_STARTED_AT/$RANK_SESSION_EXPIRES_AT/$RANK_SESSION_IP4" '////'
+    assert_equal "$(printf '%s' "$rank" | cut -d'|' -f1-5)" '||||'
+  else
+    assert_equal "$RANK_SESSION_TOKEN" rank-test-token
+    assert_equal "$(printf '%s' "$rank" | cut -d'|' -f2)" rank-test-token
+  fi
+}
+test_rank_counter_start_failure_survives_subshell() { assert_rank_counter_result unavailable 0 target_counter_unavailable; }
+test_rank_counter_read_failure_survives_subshell() { assert_rank_counter_result read_failed 0 target_counter_read_failed; }
+test_rank_counter_zero_survives_subshell() { assert_rank_counter_result zero 0 target_counter_zero; }
+test_rank_counter_success_keeps_credentials() { assert_rank_counter_result success 1 ''; }
+
+test_rank_invalid_probe_returns_existing_status() {
+  setup_rank_counter_case
+  SPEEDTEST_TOS_NETWORK=private
+  SPEEDTEST_RANK_ELIGIBLE=0
+  SPEEDTEST_RANK_DISABLED_REASON=already_disabled
+  local result
+  result=$(speedtest_run_probe download "$R4_CASE_DIR/probe" 8.8.8.8)
+  assert_equal "$result" 'failed|0|-1|-1|0|already_disabled'
+  [ ! -e "$R4_CASE_DIR/counter.calls" ] || fail 'invalid probe started target counter'
+}
+
+setup_ss_fixture() {
+  load_core
+  ss() { cat "$R4_CASE_DIR/ss.out"; }
+}
+
+test_ss_rtt_exact_remote_ipv4() {
+  setup_ss_fixture
+  cat > "$R4_CASE_DIR/ss.out" <<'EOF'
+ESTAB 0 0 1.0.0.1:40000 18.8.8.8:5201
+ cubic rtt:999.125/1 bytes_received:1000
+ESTAB 0 0 8.8.8.8:5201 9.9.9.9:5201
+ cubic rtt:888.125/1 bytes_received:1000
+ESTAB 0 0 1.0.0.1:40000 8.8.8.8:52010
+ cubic rtt:777.125/1 bytes_received:1000
+ESTAB 0 0 1.0.0.1:40000 8.8.8.8:5201
+ cubic rtt:25.125/1 bytes_received:1000
+ESTAB 0 0 1.0.0.1:40000 18.8.8.8:5201
+ cubic rtt:666.125/1 bytes_received:1000
+EOF
+  assert_equal "$(tcp_info_rtt_ms 8.8.8.8 5201)" 25.125
+}
+
+test_ss_rtt_normalizes_ipv6_without_state() {
+  setup_ss_fixture
+  printf '0 0 [2001:4860::2]:40000 [2606:4700:4700::1111]:5201\n cubic rtt:26.125/1 bytes_received:1000\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(tcp_info_rtt_ms 2606:4700:4700:0000:0000:0000:0000:1111 5201)" 26.125
+}
+
+test_ss_rtt_rejects_unrelated_and_local_endpoint() {
+  setup_ss_fixture
+  printf 'ESTAB 0 0 8.8.8.8:5201 18.8.8.8:5201\n cubic rtt:999.125/1 bytes_received:1000\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(tcp_info_rtt_ms 8.8.8.8 5201)" ''
+}
+
+test_ss_snapshot_exact_remote_ipv4() {
+  setup_ss_fixture
+  cat > "$R4_CASE_DIR/ss.out" <<'EOF'
+ESTAB 0 0 1.0.0.1:40000 18.8.8.8:443
+ cubic retrans:0/9 data_segs_out:900 segs_out:902 bytes_retrans:9000
+ESTAB 0 0 8.8.8.8:443 9.9.9.9:443
+ cubic retrans:0/8 data_segs_out:800 segs_out:802 bytes_retrans:8000
+ESTAB 0 0 1.0.0.1:40000 8.8.8.8:4430
+ cubic retrans:0/7 data_segs_out:700 segs_out:702 bytes_retrans:7000
+ESTAB 0 0 1.0.0.1:40000 8.8.8.8:443
+ cubic retrans:0/2 data_segs_out:100 segs_out:102 bytes_retrans:100
+ESTAB 0 0 1.0.0.1:40000 18.8.8.8:443
+ cubic retrans:0/6 data_segs_out:600 segs_out:602 bytes_retrans:6000
+EOF
+  assert_equal "$(speedtest_tcp_info_ss_snapshot 8.8.8.8 -4)" '2|100|102|100'
+}
+
+test_ss_snapshot_normalizes_ipv6_without_state() {
+  setup_ss_fixture
+  printf '0 0 [2001:4860::2]:40000 [2606:4700:4700::1111]:443\n cubic retrans:0/2 data_segs_out:100 segs_out:102 bytes_retrans:100\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(speedtest_tcp_info_ss_snapshot 2606:4700:4700:0000:0000:0000:0000:1111 -6)" '2|100|102|100'
+}
+
+test_ss_snapshot_rejects_unrelated_and_local_endpoint() {
+  setup_ss_fixture
+  printf 'ESTAB 0 0 8.8.8.8:443 18.8.8.8:443\n cubic retrans:0/9 data_segs_out:900 segs_out:902 bytes_retrans:9000\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(speedtest_tcp_info_ss_snapshot 8.8.8.8 -4)" ''
+}
+
+test_ss_snapshot_segs_out_fallback() {
+  setup_ss_fixture
+  printf '0 0 1.0.0.1:40000 8.8.8.8:443\n cubic segs_out:102\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(speedtest_tcp_info_ss_snapshot 8.8.8.8 -4)" '0|0|102|0'
+}
+
+test_ss_ipv6_forms_and_unrelated_connections() {
+  setup_ss_fixture
+  local target endpoint
+  while IFS='|' read -r target endpoint; do
+    printf 'ESTAB 0 0 [2001:4860::2]:40000 [%s]:5201\n cubic rtt:27.125/1 bytes_received:1000\n' "$endpoint" > "$R4_CASE_DIR/ss.out"
+    assert_equal "$(tcp_info_rtt_ms "$target" 5201)" 27.125
+    printf 'ESTAB 0 0 [2001:4860::2]:40000 [%s]:443\n cubic retrans:0/2 data_segs_out:100 segs_out:102 bytes_retrans:100\n' "$endpoint" > "$R4_CASE_DIR/ss.out"
+    assert_equal "$(speedtest_tcp_info_ss_snapshot "$target" -6)" '2|100|102|100'
+  done <<'EOF'
+2606:4700:4700::1111|2606:4700:4700:0000:0000:0000:0000:1111
+2001:4860::ABCD|2001:4860:0:0:0:0:0:abcd
+::ffff:8.8.8.8|0:0:0:0:0:ffff:808:808
+EOF
+  printf 'ESTAB 0 0 [2606:4700:4700::1111]:5201 [2606:4700:4700::1112]:5201\n cubic rtt:999/1 bytes_received:1000\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(tcp_info_rtt_ms 2606:4700:4700::1111 5201)" ''
+  printf 'ESTAB 0 0 [2606:4700:4700::1111]:443 [2606:4700:4700::1112]:443\n cubic retrans:0/9 data_segs_out:900\n' > "$R4_CASE_DIR/ss.out"
+  assert_equal "$(speedtest_tcp_info_ss_snapshot 2606:4700:4700::1111 -6)" ''
+}
+
+setup_international_flow() {
+  setup_iperf
+  DEBUG_MODE=0
+  init_privilege() { :; }; require_raw_socket_privilege() { :; }
+  clear() { :; }; print_header() { :; }
+  check_curl() { :; }; check_nping() { :; }; check_traceroute() { :; }; check_iperf3() { :; }
+  check_nexttrace() { return 1; }
+  detect_ip_stack() {
+    IPV4_WORK="${R7_IPV4_WORK:-1}"
+    IPV6_WORK="${R7_IPV6_WORK:-1}"
+  }
+  refresh_international_telegram_targets() { :; }
+  require_remote_nodes() {
+    REMOTE_CDN4_NODES=('北京|电信|domestic.example|8.8.8.8|443')
+    REMOTE_CDN6_NODES=('北京|电信|domestic.example|2001:4860::1|443')
+    if [ "${R7_EMPTY_DOMESTIC6:-0}" -eq 1 ]; then REMOTE_CDN6_NODES=(); fi
+  }
+  load_remote_applecdn6_nodes() { SPEEDTEST_APPLECDN6_REMOTE_LOADED=1; SPEEDTEST_APPLECDN6_NODES=(); }
+  start_route_background() { :; }; wait_route_background() { :; }
+  ipv6_nping_precheck() { :; }
+  test_one() { printf 'OK|北京|电信|domestic.example|%s|1|1|0.00|10.000\n' "$7" > "$RESULT_DIR/${1}_${6}"; }
+  show_progress() {
+    [ "${1:-0}" -ne 1 ] || [ "${R7_INTERNATIONAL_RUNNING:-0}" -eq 1 ] || fail 'main disabled international tasks'
+  }
+  resolve_public_ipv4s() { printf 'website-ipv4\n' >> "$R4_CASE_DIR/probe.calls"; printf '8.8.8.8\n'; }
+  probe_target() {
+    printf 'probe-%s|%s\n' "$2" "$5" >> "$R4_CASE_DIR/probe.calls"
+    printf 'OK|%s|%s|%s|%s|1|1|0.00|20.000' "$3" "$4" "$5" "$6"
+  }
+  INTERNATIONAL_IPERF_TARGETS=('asia|亚洲|fixture|iperf.example|5201')
+  INTERNATIONAL_SITE_TARGETS=('site|site.example')
+  INTERNATIONAL_CDN_TARGETS=('cdn|CDN|cdn.example')
+  INTERNATIONAL_TELEGRAM_DC_TARGETS=('1|8.8.8.8|2001:4860::1|443|443')
+  PARALLEL=1
+}
+
+run_international_flow_case() {
+  local expected="$1" expected_families="$2"
+  shift 2
+  setup_international_flow
+  parse_args --no-rank-upload "$@"
+  eval "$(declare -f run_international_tests | sed '1s/run_international_tests/run_actual_international_tests/')"
+  run_international_tests() {
+    assert_equal "$INTERNATIONAL_ENABLED" 1
+    assert_equal "$(international_total_task_count)" "$expected"
+    R7_INTERNATIONAL_RUNNING=1
+    run_actual_international_tests
+    assert_equal "$INTERNATIONAL_PROGRESS_TOTAL" "$expected"
+    assert_equal "$(count_international_progress)" "$expected"
+    assert_equal "$RESULTS_INCOMPLETE" 0
+    if [ "$DEBUG_MODE" -eq 1 ]; then
+      [ -f "$RESULT_DIR/internet_1.ips" ] && [ -f "$RESULT_DIR/internet_2.ips" ] || fail 'missing debug IP fixtures'
+    fi
+    append_international_csv "$R4_CASE_DIR/report.csv"
+    append_international_latency_csv "$R4_CASE_DIR/report.csv"
+    assert_equal "$(wc -l < "$R4_CASE_DIR/report.csv" | tr -d ' ')" "$expected"
+    show_international_results > "$R4_CASE_DIR/display.log"
+    case "$expected_families" in
+      6)
+        [ "$(cut -d'|' -f1 "$R4_CASE_DIR/iperf.calls" | sort -u)" = 6 ] || fail 'IPv4 iPerf ran in IPv6 mode'
+        [ "$(cut -d'|' -f1 "$R4_CASE_DIR/probe.calls" | sort -u)" = probe-6 ] || fail 'IPv4 website/CDN/Telegram ran in IPv6 mode'
+        ! grep -q IPv4 "$R4_CASE_DIR/report.csv" || fail 'IPv4 international CSV rows in IPv6 mode'
+        grep -q '节点-IPv6' "$R4_CASE_DIR/display.log" || fail 'missing IPv6 international display'
+        ! grep -q '节点-IPv4' "$R4_CASE_DIR/display.log" || fail 'IPv4 international display in IPv6 mode'
+        ;;
+      4)
+        assert_equal "$(cut -d'|' -f1 "$R4_CASE_DIR/iperf.calls" | sort -u)" 4
+        grep -q website-ipv4 "$R4_CASE_DIR/probe.calls" || fail 'IPv4 website/CDN tasks missing'
+        ! grep -q IPv6 "$R4_CASE_DIR/report.csv" || fail 'IPv6 international CSV rows in IPv4 mode'
+        ;;
+      both)
+        assert_equal "$(cut -d'|' -f1 "$R4_CASE_DIR/iperf.calls" | sort -u | paste -sd, -)" 4,6
+        grep -q website-ipv4 "$R4_CASE_DIR/probe.calls" || fail 'default website/CDN tasks missing'
+        grep -q 'probe-4' "$R4_CASE_DIR/probe.calls" || fail 'default IPv4 Telegram missing'
+        grep -q 'probe-6' "$R4_CASE_DIR/probe.calls" || fail 'default IPv6 Telegram missing'
+        ;;
+    esac
+    exit 0
+  }
+  main
+  fail 'main did not execute international tasks'
+}
+test_intl_ipv6_main_flow() { run_international_flow_case 3 6 --intl -v6; }
+test_intl_ipv6_all_flow() { R7_IPV4_WORK=0; run_international_flow_case 3 6 --all; }
+test_intl_ipv6_all_without_domestic_nodes() {
+  R7_IPV4_WORK=0
+  R7_EMPTY_DOMESTIC6=1
+  run_international_flow_case 3 6 --all
+}
+test_intl_ipv6_default_main_flow() { R7_IPV4_WORK=0; run_international_flow_case 3 6 --intl --province bj; }
+test_intl_ipv6_default_only_flow() { R7_IPV4_WORK=0; run_international_flow_case 3 6 --intl; }
+test_intl_ipv6_without_domestic_nodes() { R7_EMPTY_DOMESTIC6=1; run_international_flow_case 3 6 --intl -v6; }
+test_intl_ipv4_main_flow() { run_international_flow_case 5 4 --intl -v4; }
+test_intl_default_flow() { run_international_flow_case 8 both --intl; }
+test_international_debug_progress_matches_results() { run_international_flow_case 5 4 --intl -v4 --debug; }
+
+test_international_progress_ignores_debug_ips() {
+  load_core
+  : > "$RESULT_DIR/internet_1"
+  : > "$RESULT_DIR/internet_1.ips"
+  : > "$RESULT_DIR/internet_2.ips"
+  RESULTS_INCOMPLETE=0
+  check_worker_results "$(count_international_progress)" 2 国际互联 > "$R4_CASE_DIR/progress.log" 2>&1
+  printf 'international results=%s; incomplete=%s\n' "$(count_international_progress)" "$RESULTS_INCOMPLETE"
+  assert_equal "$(count_international_progress)" 1
+  assert_equal "$RESULTS_INCOMPLETE" 1
+  grep -q '结果 1/2' "$R4_CASE_DIR/progress.log" || fail 'debug IP files masked missing international result'
+}
+
+test_intl_ipv6_unavailable_skips_cleanly() {
+  setup_international_flow
+  R7_IPV6_WORK=0
+  parse_args --intl -v6 --no-rank-upload
+  local status=0
+  (main) > "$R4_CASE_DIR/main.log" 2>&1 || status=$?
+  assert_equal "$status" 0
+  grep -q '没有可执行的国际互联任务' "$R4_CASE_DIR/main.log" || fail 'missing international skip reason'
+  [ ! -e "$R4_CASE_DIR/iperf.calls" ] && [ ! -e "$R4_CASE_DIR/probe.calls" ] || fail 'unavailable IPv6 launched international probes'
+}
+
+test_intl_ipv6_empty_targets_skip() {
+  setup_international_flow
+  parse_args --intl -v6 --no-rank-upload
+  IPV6_WORK=1
+  INTERNATIONAL_IPERF_TARGETS=()
+  INTERNATIONAL_TELEGRAM_DC_TARGETS=()
+  assert_equal "$(international_total_task_count)" 0
+  run_international_tests > "$R4_CASE_DIR/international.log" 2>&1
+  assert_equal "$INTERNATIONAL_PROGRESS_TOTAL" 0
+  grep -q '没有可执行的国际互联任务' "$R4_CASE_DIR/international.log" || fail 'empty IPv6 task list was not explained'
+  [ ! -e "$R4_CASE_DIR/iperf.calls" ] && [ ! -e "$R4_CASE_DIR/probe.calls" ] || fail 'empty IPv6 task list launched IPv4 tasks'
+}
+
 if [ "${1:-}" = --case ]; then
   "$2"
   exit 0
@@ -360,6 +690,18 @@ tests=(
   test_apple_upload_producer_sigpipe test_apple_strict_upload_producer_sigpipe test_apple_failure_csv_and_display
   test_http_probe_headers test_http_probe_optional test_international_weighted_results
   test_telegram_csv_family test_iperf_csv_fields test_speedtest_csv_partial_failure
+  test_rank_counter_start_failure_survives_subshell test_rank_counter_read_failure_survives_subshell
+  test_rank_counter_zero_survives_subshell test_rank_counter_success_keeps_credentials
+  test_rank_invalid_probe_returns_existing_status
+  test_ss_rtt_exact_remote_ipv4 test_ss_rtt_normalizes_ipv6_without_state
+  test_ss_rtt_rejects_unrelated_and_local_endpoint test_ss_snapshot_exact_remote_ipv4
+  test_ss_snapshot_normalizes_ipv6_without_state test_ss_snapshot_rejects_unrelated_and_local_endpoint
+  test_ss_snapshot_segs_out_fallback
+  test_ss_ipv6_forms_and_unrelated_connections
+  test_intl_ipv6_main_flow test_intl_ipv6_all_flow test_intl_ipv6_without_domestic_nodes test_intl_ipv4_main_flow test_intl_default_flow
+  test_intl_ipv6_all_without_domestic_nodes test_intl_ipv6_default_main_flow test_intl_ipv6_default_only_flow
+  test_international_progress_ignores_debug_ips test_international_debug_progress_matches_results
+  test_intl_ipv6_unavailable_skips_cleanly test_intl_ipv6_empty_targets_skip
 )
 if [ "$#" -gt 0 ]; then tests=("$@"); fi
 passed=0; failed=0
@@ -367,7 +709,10 @@ for test_name in "${tests[@]}"; do
   export R4_CASE_DIR="$RUN_DIR/$test_name"
   export TMPDIR="$R4_CASE_DIR/tmp"
   mkdir -p "$TMPDIR"
-  if timeout 30 bash "$0" --case "$test_name" > "$R4_CASE_DIR/output.log" 2>&1; then
+  if timeout 30 env -i PATH="$PATH" HOME="${HOME:-}" TMPDIR="$TMPDIR" \
+    R4_CASE_DIR="$R4_CASE_DIR" R4_REPO_ROOT="$REPO_ROOT" R4_CORE_SOURCE="$CORE_SOURCE" \
+    LANG="${LANG:-}" LC_ALL="${LC_ALL:-}" SYSTEMROOT="${SYSTEMROOT:-}" WINDIR="${WINDIR:-}" \
+    bash "$0" --case "$test_name" > "$R4_CASE_DIR/output.log" 2>&1; then
     printf 'PASS %s\n' "$test_name"
     passed=$((passed + 1))
   else

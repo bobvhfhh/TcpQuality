@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 CORE_SOURCE="$REPO_ROOT/runTcpQuality-core.sh"
-ROOTFS_SOURCE="$REPO_ROOT/runTcpQuality-rootfs.sh"
+ROOTFS_SOURCE=${R7_ROOTFS_SOURCE:-$REPO_ROOT/runTcpQuality-rootfs.sh}
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_equal() { [ "$1" = "$2" ] || fail "expected <$2>, got <$1>"; }
@@ -153,6 +153,141 @@ test_rootfs_cleanup_removes_runtime_dir_after_success() {
   assert_equal "$UNMOUNT_FAILED" 0
 }
 
+setup_rootfs_output_case() {
+  source <(sed -n '/^persist_guest_outputs() {/,/^}/p; /^cleanup() {/,/^}/p' "$ROOTFS_SOURCE")
+  RUNTIME_DIR="$R5_CASE_DIR/runtime"
+  GUEST_TMP_HOST="$RUNTIME_DIR/guest-tmp"
+  OUTPUT_DIR="$R5_CASE_DIR/output"
+  OUTPUTS_PERSISTED=0
+  OUTPUTS_PERSIST_FAILED=0
+  INTERRUPTED=0
+  CREATED_ROOTFS=0
+  DOCKER_CID=''
+  DOCKER_REMOVE_IMAGE=0
+  MOUNTED=()
+  terminate_child() { :; }
+  mkdir -p "$GUEST_TMP_HOST"
+  printf 'original CSV\n' > "$GUEST_TMP_HOST/report.csv"
+  printf 'original log\n' > "$GUEST_TMP_HOST/probe.log"
+}
+
+test_rootfs_output_move_failure_retains_and_retries() {
+  setup_rootfs_output_case
+  mv() { return 17; }
+  cleanup > "$R5_CASE_DIR/cleanup.log" 2>&1
+  assert_equal "$OUTPUTS_PERSISTED" 0
+  assert_equal "$OUTPUTS_PERSIST_FAILED" 1
+  assert_equal "$(cat "$GUEST_TMP_HOST/report.csv")" 'original CSV'
+  assert_equal "$(cat "$GUEST_TMP_HOST/probe.log")" 'original log'
+  grep -Fq "已保留临时目录: $RUNTIME_DIR" "$R5_CASE_DIR/cleanup.log" || fail 'missing retained output path'
+  unset -f mv
+  cleanup
+  assert_equal "$OUTPUTS_PERSISTED" 1
+  assert_equal "$OUTPUTS_PERSIST_FAILED" 0
+  [ ! -d "$RUNTIME_DIR" ] || fail 'successful persistence retry retained runtime'
+  assert_equal "$(cat "$OUTPUT_DIR/report.csv")" 'original CSV'
+  assert_equal "$(cat "$OUTPUT_DIR/probe.log")" 'original log'
+}
+
+test_rootfs_output_mkdir_failure_retains() {
+  setup_rootfs_output_case
+  mkdir() { return 17; }
+  cleanup > "$R5_CASE_DIR/cleanup.log" 2>&1
+  assert_equal "$OUTPUTS_PERSISTED" 0
+  assert_equal "$OUTPUTS_PERSIST_FAILED" 1
+  [ -f "$GUEST_TMP_HOST/report.csv" ] || fail 'mkdir failure lost original output'
+  grep -Fq "已保留临时目录: $RUNTIME_DIR" "$R5_CASE_DIR/cleanup.log" || fail 'missing retained output path'
+}
+
+test_rootfs_partial_output_move_retries_without_overwrite() {
+  setup_rootfs_output_case
+  mkdir -p "$OUTPUT_DIR"
+  printf 'existing CSV\n' > "$OUTPUT_DIR/report.csv"
+  mv() { [[ "$*" != *probe.log* ]] && command mv "$@"; }
+  cleanup > "$R5_CASE_DIR/cleanup.log" 2>&1
+  assert_equal "$OUTPUTS_PERSISTED" 0
+  assert_equal "$(cat "$OUTPUT_DIR/report.csv")" 'existing CSV'
+  assert_equal "$(cat "$OUTPUT_DIR/report.1.csv")" 'original CSV'
+  [ -f "$GUEST_TMP_HOST/probe.log" ] || fail 'partial move lost pending log'
+  unset -f mv
+  cleanup
+  assert_equal "$OUTPUTS_PERSISTED" 1
+  assert_equal "$(cat "$OUTPUT_DIR/probe.log")" 'original log'
+  [ ! -d "$RUNTIME_DIR" ] || fail 'partial move retry retained runtime'
+}
+
+prepare_rootfs_guest_wrapper() {
+  # 运行实际 trap、cleanup 和 guest 启动段，替代准备 rootfs/挂载的特权步骤。
+  local wrapper="$R5_CASE_DIR/wrapper.sh"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    sed -n '/^CREATED_ROOTFS=0/,/^verify_sha256() {/p' "$ROOTFS_SOURCE" | sed '$d'
+    cat <<'EOF'
+OUTPUT_DIR="$R5_CASE_DIR/output"
+RUNTIME_DIR="$R5_CASE_DIR/runtime"
+GUEST_TMP_HOST="$RUNTIME_DIR/guest-tmp"
+mkdir -p "$GUEST_TMP_HOST"
+printf 'guest result\n' > "$GUEST_TMP_HOST/report.csv"
+if [ "${R7_MOVE_FAIL:-0}" = 1 ]; then mv() { return 17; }; fi
+guest_command=(bash "$R5_CASE_DIR/guest.sh" "${R7_GUEST_RC:-0}")
+EOF
+    sed -n '/^set +e$/,$p' "$ROOTFS_SOURCE"
+  } > "$wrapper"
+}
+
+test_rootfs_guest_term_stops_promptly() {
+  prepare_rootfs_guest_wrapper
+  cat > "$R5_CASE_DIR/guest.sh" <<'EOF'
+#!/usr/bin/env bash
+sleep 8 &
+sleeper=$!
+trap 'printf "TERM\n" > "$R5_CASE_DIR/guest.signal"; kill "$sleeper" 2>/dev/null; wait "$sleeper" 2>/dev/null; exit 143' TERM
+printf '%s\n' "$BASHPID" > "$R5_CASE_DIR/guest.pid"
+wait "$sleeper"
+EOF
+  bash "$R5_CASE_DIR/wrapper.sh" > "$R5_CASE_DIR/wrapper.log" 2>&1 &
+  local wrapper_pid=$! attempt status=0 timely=0 started elapsed
+  for attempt in {1..100}; do
+    [ ! -s "$R5_CASE_DIR/guest.pid" ] || break
+    sleep 0.02
+  done
+  [ -s "$R5_CASE_DIR/guest.pid" ] || fail 'guest did not start'
+  started=$(date +%s%3N)
+  kill -TERM "$wrapper_pid"
+  for attempt in {1..100}; do
+    if ! kill -0 "$wrapper_pid" 2>/dev/null; then timely=1; break; fi
+    sleep 0.02
+  done
+  if [ "$timely" -ne 1 ]; then
+    kill -TERM "$(cat "$R5_CASE_DIR/guest.pid")" 2>/dev/null || true
+  fi
+  wait "$wrapper_pid" || status=$?
+  elapsed=$(( $(date +%s%3N) - started ))
+  printf 'TERM exit latency: %s ms; guest sleep: 8000 ms\n' "$elapsed"
+  assert_equal "$timely" 1
+  [ "$elapsed" -lt 3000 ] || fail "wrapper took too long to stop: ${elapsed}ms"
+  assert_equal "$status" 143
+  assert_equal "$(cat "$R5_CASE_DIR/guest.signal")" TERM
+}
+
+test_rootfs_guest_exit_code_survives_persist_failure() {
+  prepare_rootfs_guest_wrapper
+  printf '#!/usr/bin/env bash\nexit "$1"\n' > "$R5_CASE_DIR/guest.sh"
+  local code status mode
+  for mode in 0 1; do
+    for code in 0 17 127; do
+      status=0
+      R7_GUEST_RC="$code" R7_MOVE_FAIL="$mode" bash "$R5_CASE_DIR/wrapper.sh" > "$R5_CASE_DIR/wrapper.log" 2>&1 || status=$?
+      assert_equal "$status" "$code"
+      if [ "$mode" -eq 1 ]; then
+        [ -f "$R5_CASE_DIR/runtime/guest-tmp/report.csv" ] || fail 'guest exit lost unsaved output'
+      else
+        [ ! -d "$R5_CASE_DIR/runtime" ] || fail 'normal guest exit retained runtime'
+      fi
+    done
+  done
+}
+
 if [ "${1:-}" = --case ]; then
   shift
   "$@"
@@ -166,6 +301,11 @@ tests=(
   test_probe_debug_bundle_excludes_rank_credentials
   test_rootfs_cleanup_retains_runtime_dir_after_unmount_failure
   test_rootfs_cleanup_removes_runtime_dir_after_success
+  test_rootfs_output_move_failure_retains_and_retries
+  test_rootfs_output_mkdir_failure_retains
+  test_rootfs_partial_output_move_retries_without_overwrite
+  test_rootfs_guest_term_stops_promptly
+  test_rootfs_guest_exit_code_survives_persist_failure
 )
 if [ "$#" -gt 0 ]; then tests=("$@"); fi
 passed=0
@@ -176,6 +316,7 @@ for test_name in "${tests[@]}"; do
   mkdir -p "$TMPDIR"
   if timeout 30 env -i \
     PATH="$PATH" HOME="${HOME:-}" TMPDIR="$TMPDIR" R5_CASE_DIR="$R5_CASE_DIR" \
+    R7_ROOTFS_SOURCE="$ROOTFS_SOURCE" \
     LANG="${LANG:-}" LC_ALL="${LC_ALL:-}" \
     SYSTEMROOT="${SYSTEMROOT:-}" WINDIR="${WINDIR:-}" \
     bash "$0" --case "$test_name" > "$R5_CASE_DIR/output.log" 2>&1; then

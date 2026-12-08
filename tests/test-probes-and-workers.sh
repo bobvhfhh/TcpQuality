@@ -478,6 +478,53 @@ test_workers_missing_outfile() {
   assert_equal "$RESULTS_INCOMPLETE" 1
 }
 
+assert_route_background_status() {
+  local worker_rc="$1" expected="$2"
+  load_core
+  ROUTE_PROGRESS_TOTAL=1
+  MULTI_PROGRESS_MODE=1
+  PARALLEL=1
+  print_cdn_entries() { printf '北京|电信|fixture.example|8.8.8.8|443\n'; }
+  route_trace_one() {
+    printf 'OK|北京|电信|tcp|fixture.example|Hidden\n' > "$RESULT_DIR/${9}_${6}"
+    return "$worker_rc"
+  }
+  start_route_background "$R3_CASE_DIR/routes" '' 1 0
+  wait_route_background > "$R3_CASE_DIR/wait.log" 2>&1
+  assert_equal "$(count_route_progress)" 1
+  assert_equal "$RESULTS_INCOMPLETE" "$expected"
+  [ -s "$R3_CASE_DIR/routes" ] || fail 'route background lost partial labels'
+  [ -s "$RESULT_DIR/summary_route4_1" ] || fail 'route background removed worker output'
+  if [ "$worker_rc" -ne 0 ]; then
+    grep -q '回程识别后台任务异常退出' "$R3_CASE_DIR/wait.log" || fail 'route background failure not reported'
+    grep -q '状态 17' "$RESULT_DIR/route.log" || fail 'worker failure not captured'
+  fi
+}
+test_route_background_propagates_internal_worker_failure() { assert_route_background_status 17 1; }
+test_route_background_success() { assert_route_background_status 0 0; }
+
+assert_speedtest_background_status() {
+  local worker_rc="$1" expected="$2"
+  load_core
+  MULTI_PROGRESS_MODE=1
+  SPEEDTEST_PROGRESS_TOTAL=1
+  speedtest_applecdn6_tests_enabled() { return 1; }
+  collect_speedtest_results() {
+    printf 'ROW\tpartial;1|2|3|node|city\n' > "$SPEEDTEST_STATE_FILE"
+    return "$worker_rc"
+  }
+  start_speedtest_background 0 0
+  wait_speedtest_background > "$R3_CASE_DIR/wait.log" 2>&1
+  assert_equal "$RESULTS_INCOMPLETE" "$expected"
+  assert_equal "${SPEEDTEST_ROWS[*]}" 'partial;1|2|3|node|city'
+  if [ "$worker_rc" -ne 0 ]; then
+    grep -q '测速后台任务异常退出' "$R3_CASE_DIR/wait.log" || fail 'speedtest background failure not reported'
+    grep -q '17' "$R3_CASE_DIR/wait.log" || fail 'speedtest failure status not reported'
+  fi
+}
+test_speedtest_background_propagates_failure() { assert_speedtest_background_status 17 1; }
+test_speedtest_background_success() { assert_speedtest_background_status 0 0; }
+
 if [ "${1:-}" = --case ]; then
   "$2"
   exit 0
@@ -504,6 +551,8 @@ tests=(
   test_workers_nonzero_exit test_workers_fast_nonzero_exit test_workers_multiple_completed_exits
   test_workers_completed_exit_127 test_workers_exit_127
   test_workers_signal_exit test_workers_success test_workers_missing_outfile
+  test_route_background_propagates_internal_worker_failure test_route_background_success
+  test_speedtest_background_propagates_failure test_speedtest_background_success
 )
 if [ "$#" -gt 0 ]; then tests=("$@"); fi
 passed=0; failed=0
@@ -511,7 +560,10 @@ for test_name in "${tests[@]}"; do
   export R3_CASE_DIR="$RUN_DIR/$test_name"
   export TMPDIR="$R3_CASE_DIR/tmp"
   mkdir -p "$TMPDIR"
-  if timeout 45 bash "$0" --case "$test_name" > "$R3_CASE_DIR/output.log" 2>&1; then
+  if timeout 45 env -i PATH="$PATH" HOME="${HOME:-}" TMPDIR="$TMPDIR" \
+    R3_CASE_DIR="$R3_CASE_DIR" R3_REPO_ROOT="$REPO_ROOT" R3_CORE_SOURCE="$CORE_SOURCE" \
+    LANG="${LANG:-}" LC_ALL="${LC_ALL:-}" SYSTEMROOT="${SYSTEMROOT:-}" WINDIR="${WINDIR:-}" \
+    bash "$0" --case "$test_name" > "$R3_CASE_DIR/output.log" 2>&1; then
     printf 'PASS %s\n' "$test_name"
     passed=$((passed + 1))
   else

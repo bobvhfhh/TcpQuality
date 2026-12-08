@@ -22,6 +22,8 @@ TCPQUALITY_RAW_BASE=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main \
 - `--allow-speedtest-staged`：保留的 rootfs 透传选项；当前 core 不提供三段限速测速，普通单线程测速使用 curl，不修改 qdisc/ifb。
 - `--rootfs-help`：显示 rootfs 运行器帮助。
 
+rootfs 运行结束后会将 CSV、日志和诊断产物移到输出目录；创建目录或移动文件失败时，会打印并保留含原始产物的临时目录，重试保存成功后再删除。保存失败不会改变检测进程的退出码。收到 TERM 时，运行器会终止 guest 并执行清理。
+
 检测参数：
 
 - `-h`、`--help`：显示帮助信息并退出。
@@ -37,7 +39,7 @@ TCPQUALITY_RAW_BASE=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main \
 - `--route-protocol PROTO`：选择 `--route` 使用的 `tcp`、`udp` 或 `both` 协议，默认 `tcp`。
 - `--speedtest`：完成 TCP 质量探测后，追加单线程测速。
 - `--only-speedtest`：仅运行单线程测速。
-- `--intl`：单独使用时仅运行国际互联；与 `-v4`、`-v6`、`--all` 等组合时追加国际互联。
+- `--intl`：单独使用时仅运行国际互联；与 `-v4`、`-v6`、`--all` 等组合时追加国际互联。国际任务会自动跳过不可用的地址族：`--intl -v6` 仅运行 IPv6 iPerf3 和 Telegram DC，IPv4 不可用时其他组合也保留 IPv6 国际任务并跳过仅支持 IPv4 的网站/CDN 项目；没有可执行的国际任务时会提示跳过。
 - `--no-rank-upload`：关闭报告上传和速度排名。
 - 国际互联探测包含 Telegram DC1–DC5；地址和端口从中央 `getNodes` 服务获取，中央服务每 5 分钟刷新一次，自动检测可用 IPv4/IPv6 并跳过不可用地址族。服务不可用时使用内置引导地址兜底。
 - `--province CODE`：仅检测指定省份，可重复；也支持 `-bj`、`-sh`、`-gd` 等省份简写。
@@ -47,7 +49,7 @@ TCPQUALITY_RAW_BASE=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main \
 
 IPv4 大包预检使用 1200 B 报文；通过预检后，各节点约四分之三的探测使用 900–1200 B，其余使用 120、240 或 480 B，发包数由 `-c` 设置。显式 `-s` 的普通探测包长与这套策略分别生效。
 
-nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。后台任务会核对退出状态，Bash 5.1 以下的回退分支也会保留已完成任务的状态；任务异常退出或结果文件为空时，会提示任务未完成并保留中间结果。
+nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。后台任务会核对退出状态，Bash 5.1 以下的回退分支也会保留已完成任务的状态；路由内部 worker 或测速后台阶段异常退出，以及结果文件为空时，会提示任务未完成并保留中间结果，已有的测速部分状态仍会加载。
 
 国际节点 iPerf3 的每个节点/协议/方向最多尝试 10 次，主节点和备用节点各自计数，共用默认 45 秒尝试预算；连续 5 个端口拒绝连接时提前结束当前节点，网络不可达时立即结束当前节点。可通过 `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` 设置 1–600 秒。iPerf3 或 timeout 退出码为 124、137 时，本次尝试判为失败，即使 JSON 已包含连接信息或 RTT；未成功且仍有预算时继续重试或切换备用节点。DNS 解析耗时可能额外超出预算；没有 `timeout` 命令时，单次 iPerf 运行可能超过剩余预算。
 
@@ -62,6 +64,8 @@ nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路�
 | `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` | `45` | 主备节点共用尝试预算，范围 1–600 秒 |
 
 国内 TOS 和 Apple IPv6 测速节点支持 CRLF 与末行无换行的 TSV。TOS 节点使用公网 IPv4 校验，跳过非法地址、私网地址及不匹配的地址族；Apple IPv6 沿用现有 IPv6 地址校验。
+
+TOS 目标计数器无法启动、读取失败或字节零增量时，本次测速会禁用排名并清除排名凭证，后续成功探测不会恢复资格。通过 `ss` 获取 RTT 和重传快照时，按远端地址和端口精确匹配连接，IPv6 的展开与压缩写法视为同一地址。
 
 普通 Apple CDN 上传和下载测速将非 2xx HTTP 响应、连接重置等 curl 错误记录为失败。达到 `--max-time` 的退出码 28，只有在已经传输数据且耗时达到配置窗口时才保留样本，并按传输字节数除以完整耗时计算平均速度；提前超时和零字节样本判为失败。固定节点的严格 Apple IPv6 上传分支继续保留 HTTP 413 已接收前缀的测速语义。
 

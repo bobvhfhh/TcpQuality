@@ -316,6 +316,7 @@ TEMP_ROOT_PARENT=""
 RUNTIME_DIR=""
 GUEST_TMP_HOST=""
 OUTPUTS_PERSISTED=0
+OUTPUTS_PERSIST_FAILED=0
 CHILD_PID=""
 CHILD_SESSION=0
 DOCKER_CID=""
@@ -328,7 +329,12 @@ persist_guest_outputs() {
   local artifact base destination stem suffix counter
   [ "$OUTPUTS_PERSISTED" -eq 0 ] || return 0
   [ -n "${GUEST_TMP_HOST:-}" ] && [ -d "$GUEST_TMP_HOST" ] || return 0
-  mkdir -p "$OUTPUT_DIR" || return 0
+  OUTPUTS_PERSIST_FAILED=0
+  if ! mkdir -p "$OUTPUT_DIR"; then
+    OUTPUTS_PERSIST_FAILED=1
+    echo "[!] 无法创建输出目录: $OUTPUT_DIR" >&2
+    return 0
+  fi
 
   for artifact in "$GUEST_TMP_HOST"/*.csv "$GUEST_TMP_HOST"/*.tar.gz "$GUEST_TMP_HOST"/*.log "$GUEST_TMP_HOST"/tcpquality-results.*; do
     [ -f "$artifact" ] || [ -d "$artifact" ] || continue
@@ -346,10 +352,15 @@ persist_guest_outputs() {
       destination="$OUTPUT_DIR/${stem}.${counter}${suffix}"
     fi
     if ! mv -- "$artifact" "$destination"; then
+      OUTPUTS_PERSIST_FAILED=1
       echo "[!] 输出文件保留失败: $artifact -> $destination" >&2
     fi
   done
-  OUTPUTS_PERSISTED=1
+  if [ "$OUTPUTS_PERSIST_FAILED" -eq 0 ]; then
+    OUTPUTS_PERSISTED=1
+  fi
+  # 保存状态由独立变量传递，不能覆盖 guest 的退出码或触发调用方的 errexit。
+  return 0
 }
 
 terminate_child() {
@@ -406,10 +417,12 @@ cleanup() {
     fi
   done
   if [ -n "${RUNTIME_DIR:-}" ] && [ -d "$RUNTIME_DIR" ]; then
-    if [ "$UNMOUNT_FAILED" -eq 0 ]; then
-      rm -rf -- "$RUNTIME_DIR"
-    else
+    if [ "$UNMOUNT_FAILED" -ne 0 ]; then
       echo "[!] 存在未卸载的挂载点，已保留临时目录: $RUNTIME_DIR" >&2
+    elif [ "${OUTPUTS_PERSIST_FAILED:-0}" -ne 0 ]; then
+      echo "[!] 输出尚未保存，已保留临时目录: $RUNTIME_DIR" >&2
+    else
+      rm -rf -- "$RUNTIME_DIR"
     fi
   fi
   if [ "$CREATED_ROOTFS" -eq 1 ] &&
@@ -1233,8 +1246,18 @@ guest_command=(
 )
 
 set +e
-"${guest_command[@]}"
+CHILD_SESSION=0
+if command -v setsid >/dev/null 2>&1; then
+  setsid "${guest_command[@]}" <&0 &
+  CHILD_SESSION=1
+else
+  "${guest_command[@]}" <&0 &
+fi
+CHILD_PID=$!
+wait "$CHILD_PID"
 guest_rc=$?
+CHILD_PID=""
+CHILD_SESSION=0
 set -e
 persist_guest_outputs
 exit "$guest_rc"
