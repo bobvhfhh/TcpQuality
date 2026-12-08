@@ -18,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 - `--no-rootfs`：直接在宿主环境运行检测 core。
 - `--rootfs-distro NAME`：选择 `debian` 或 `alpine`，默认 `debian`。
 - `--debug-rootfs`：保留本次临时 rootfs，便于调试。
-- `--allow-speedtest-staged`：允许三段限速测速修改宿主 qdisc/ifb。
+- `--allow-speedtest-staged`：保留的 rootfs 透传选项；当前 core 不提供三段限速测速，普通单线程测速使用 curl，不修改 qdisc/ifb。
 - `--rootfs-help`：显示 rootfs 运行器帮助。
 
 检测参数：
@@ -48,20 +48,25 @@ IPv4 大包预检使用 1200 B 报文；通过预检后，各节点约四分之�
 
 nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路由信息时尝试二层发包回退，预检同时校验本次 SYN 对应的 ACK。合并主备节点结果时，丢包率按总发送和接收数计算，平均 RTT 按有效响应数量加权。Bash 5.1 及以上会完整核对后台任务退出状态；任务异常退出或结果文件为空时，会提示任务未完成并保留中间结果。
 
-国际节点的每个 iPerf 测试默认最多重试 10 次，主节点和备用节点共用 45 秒尝试预算；连续 5 个端口拒绝连接或网络不可达时提前结束当前节点。可通过 `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` 设置 1–600 秒。DNS 解析耗时可能额外超出预算；没有 `timeout` 命令时，单次 iPerf 运行可能超过剩余预算。缩短预算可能使较慢或临时繁忙的节点显示失败。
+国际节点 iPerf3 的每个节点/协议/方向最多尝试 10 次，主节点和备用节点各自计数，共用默认 45 秒尝试预算；连续 5 个端口拒绝连接时提前结束当前节点，网络不可达时立即结束当前节点。可通过 `TCPQUALITY_INTERNATIONAL_IPERF_BUDGET_SECONDS` 设置 1–600 秒。iPerf3 或 timeout 退出码为 124、137 时，本次尝试判为失败，即使 JSON 已包含连接信息或 RTT；未成功且仍有预算时继续重试或切换备用节点。DNS 解析耗时可能额外超出预算；没有 `timeout` 命令时，单次 iPerf 运行可能超过剩余预算。
+
+国内 TOS 和 Apple IPv6 测速节点支持 CRLF 与末行无换行的 TSV。TOS 节点使用公网 IPv4 校验，跳过非法地址、私网地址及不匹配的地址族；Apple IPv6 沿用现有 IPv6 地址校验。
+
+普通 Apple CDN 上传和下载测速将非 2xx HTTP 响应、连接重置等 curl 错误记录为失败。达到 `--max-time` 的退出码 28，只有在已经传输数据且耗时达到配置窗口时才保留样本，并按传输字节数除以完整耗时计算平均速度；提前超时和零字节样本判为失败。固定节点的严格 Apple IPv6 上传分支继续保留 HTTP 413 已接收前缀的测速语义。
 
 ## 本地检查
 
-在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测和并发分支，无需 root、真实网络或 rootfs：
+在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测、并发、国际互联和单线程测速分支，无需 root、真实网络或 rootfs：
 
 ```bash
 bash tests/check.sh
 bash tests/test-entry-and-args.sh
 bash tests/test-nodes-and-routes.sh
 bash tests/test-probes-and-workers.sh
+bash tests/test-international-and-speedtest.sh
 ```
 
-测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测测试默认使用 `artifacts/tmp/test-runs/`。
+测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测及国际互联/测速测试默认使用 `artifacts/tmp/test-runs/`。
 
 ## 许可证
 

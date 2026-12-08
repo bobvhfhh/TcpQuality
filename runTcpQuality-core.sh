@@ -4047,7 +4047,7 @@ international_latency_test_one() {
   local deadline="${14:-}" primary_deadline remaining attempt_timeout refused_count=0 error_lower
   local outfile="${RESULT_DIR}/international_latency_${family}_${direction}_${idx}"
   local ip="" port="" json err_file rtt_us tcp_rtt_ms latency="-" retransmits="-" candidate_retransmits="" status="FAIL"
-  local first_port last_port attempt=0 error_reason="" iperf_pid
+  local first_port last_port attempt=0 error_reason="" iperf_pid iperf_status
   local -a iperf_direction_args=()
 
   [[ "$deadline" =~ ^[0-9]+$ ]] || deadline=$((SECONDS + INTERNATIONAL_IPERF_BUDGET_SECONDS))
@@ -4114,6 +4114,7 @@ international_latency_test_one() {
     err_file="${json}.err"
     tcp_rtt_ms=""
     candidate_retransmits=""
+    iperf_status=0
     if [ "${direction}" = "download" ] && command -v ss >/dev/null 2>&1; then
       if command -v timeout >/dev/null 2>&1; then
         timeout -k 1 "$attempt_timeout" iperf3 "-${family}" "${iperf_direction_args[@]}" -c "$ip" -p "$port" \
@@ -4132,18 +4133,18 @@ international_latency_test_one() {
         [[ "${tcp_rtt_ms}" =~ ^[0-9]+([.][0-9]+)?$ ]] || tcp_rtt_ms=""
         sleep 0.2
       done
-      wait "${iperf_pid}" || true
+      wait "${iperf_pid}" || iperf_status=$?
     else
       if command -v timeout >/dev/null 2>&1; then
         timeout -k 1 "$attempt_timeout" iperf3 "-${family}" "${iperf_direction_args[@]}" -c "$ip" -p "$port" \
           -t "$INTERNATIONAL_IPERF_SECONDS" -b "$INTERNATIONAL_IPERF_RATE" \
           -J --connect-timeout "$INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS" \
-          > "$json" 2> "$err_file" || true
+          > "$json" 2> "$err_file" || iperf_status=$?
       else
         iperf3 "-${family}" "${iperf_direction_args[@]}" -c "$ip" -p "$port" \
           -t "$INTERNATIONAL_IPERF_SECONDS" -b "$INTERNATIONAL_IPERF_RATE" \
           -J --connect-timeout "$INTERNATIONAL_IPERF_CONNECT_TIMEOUT_MS" \
-          > "$json" 2> "$err_file" || true
+          > "$json" 2> "$err_file" || iperf_status=$?
       fi
     fi
 
@@ -4163,7 +4164,9 @@ international_latency_test_one() {
     if [ -z "$error_reason" ] && [ -s "$err_file" ]; then
       error_reason=$(tr '\n' ' ' < "$err_file" | sed 's/[[:space:]][[:space:]]*/ /g' | cut -c1-240)
     fi
-    if jq -e '(.error? // "") == "" and (((.start.connected // []) | length) > 0)' "$json" >/dev/null 2>&1; then
+    if [ "$iperf_status" -eq 124 ] || [ "$iperf_status" -eq 137 ]; then
+      error_reason="iperf3-exit-${iperf_status}${error_reason:+: $error_reason}"
+    elif jq -e '(.error? // "") == "" and (((.start.connected // []) | length) > 0)' "$json" >/dev/null 2>&1; then
       if [[ "$direction" = "download" && "$tcp_rtt_ms" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
         latency=$(awk -v ms="$tcp_rtt_ms" 'BEGIN { printf "%.3f", ms }')
       elif [[ "$rtt_us" =~ ^[0-9]+([.][0-9]+)?$ ]] && [ "$(awk -v us="$rtt_us" 'BEGIN { print (us > 0) ? 1 : 0 }')" -eq 1 ]; then
@@ -4201,8 +4204,8 @@ international_latency_test_one() {
     return
   fi
   if [ "$DEBUG_MODE" -eq 1 ]; then
-    printf 'status=%s\nfamily=IPv%s\ndirection=%s\nhost=%s\nip=%s\nports=%s-%s\nattempts=%s\nrtt_tcp_info_ms=%s\nretransmits=%s\nreason=%s\n' \
-      "$status" "$family" "$direction" "$host" "$ip" "$first_port" "$last_port" "$attempt" "${tcp_rtt_ms:--}" "$retransmits" "${error_reason:--}" \
+    printf 'status=%s\nfamily=IPv%s\ndirection=%s\nhost=%s\nip=%s\nports=%s-%s\nattempts=%s\nexit_code=%s\nrtt_tcp_info_ms=%s\nretransmits=%s\nreason=%s\n' \
+      "$status" "$family" "$direction" "$host" "$ip" "$first_port" "$last_port" "$attempt" "${iperf_status:--}" "${tcp_rtt_ms:--}" "$retransmits" "${error_reason:--}" \
       > "${outfile}.debug"
   fi
   printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
@@ -4791,12 +4794,13 @@ load_remote_speedtest_nodes() {
     return 1
   fi
 
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
     line=${line//$'\t'/'|'}
     IFS='|' read -r type family prov isp host ip port target backup_host backup_ip backup_port backup_target <<< "$line"
     [ "$type" = "type" ] && continue
     [ "$family" = "4" ] || continue
-    [ -n "$ip" ] || continue
+    is_public_ipv4 "$ip" || continue
     case "$type" in
       tos|tosutil|speedtest) ;;
       *) continue ;;
@@ -4856,7 +4860,8 @@ load_remote_applecdn6_nodes() {
   fi
 
   SPEEDTEST_APPLECDN6_NODES=()
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
     line=${line//$'\t'/'|'}
     IFS='|' read -r type family prov isp host ip port target backup_host backup_ip backup_port backup_target <<< "$line"
     [ "$type" = "type" ] && continue
@@ -6150,8 +6155,7 @@ speedtest_applecdn_curl_download() {
     [ "$retrans" -ge 0 ] || retrans=0
   fi
   IFS='|' read -r bytes total curl_speed remote_ip connect appconnect starttransfer http_code <<<"$meta"
-  if [ "$strict_mode" = "1" ] &&
-     speedtest_curl_partial_timeout_valid "$exit_code" "$total" "$timeout" "${bytes:-0}"; then
+  if speedtest_curl_partial_timeout_valid "$exit_code" "$total" "$timeout" "${bytes:-0}"; then
     partial_timeout=1
     curl_speed=$(speedtest_curl_average_rate "${bytes:-0}" "$total")
   fi
@@ -6168,7 +6172,8 @@ speedtest_applecdn_curl_download() {
     elif [ "$partial_timeout" -ne 1 ]; then
       direction_failed=1
     fi
-  elif [ "$exit_code" -ne 0 ] && [ "${bytes:-0}" -le 0 ] 2>/dev/null; then
+  elif { [ -n "$http_code" ] && ! [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; } ||
+       { [ "$exit_code" -ne 0 ] && [ "$partial_timeout" -ne 1 ]; }; then
     direction_failed=1
   fi
   if [ "$direction_failed" -eq 1 ]; then
@@ -6257,6 +6262,9 @@ speedtest_applecdn_curl_upload() {
         -o /dev/null \
         -w '%{size_upload}|%{time_total}|%{speed_upload}|%{remote_ip}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{http_code}' \
         "$SPEEDTEST_APPLECDN_UPLOAD_URL" 2>"${output_file}.err"
+    # 以 curl 的状态判断传输结果，供数端提前收到 SIGPIPE 不覆盖成功响应。
+    pipeline_status=("${PIPESTATUS[@]}")
+    exit "${pipeline_status[1]:-1}"
   )
   exit_code=$?
   set -e
@@ -6303,8 +6311,7 @@ speedtest_applecdn_curl_upload() {
     fi
   fi
   IFS='|' read -r bytes total curl_speed remote_ip connect appconnect starttransfer http_code <<<"$meta"
-  if [ "$ratio_mode" = "1" ] &&
-     speedtest_curl_partial_timeout_valid "$exit_code" "$total" "$timeout" "${bytes:-0}"; then
+  if speedtest_curl_partial_timeout_valid "$exit_code" "$total" "$timeout" "${bytes:-0}"; then
     partial_timeout=1
     curl_speed=$(speedtest_curl_average_rate "${bytes:-0}" "$total")
   fi
@@ -6331,7 +6338,8 @@ speedtest_applecdn_curl_upload() {
     elif [ "$partial_timeout" -ne 1 ]; then
       direction_failed=1
     fi
-  elif [ "$exit_code" -ne 0 ] && [ "${bytes:-0}" -le 0 ] 2>/dev/null; then
+  elif { [ -n "$http_code" ] && ! [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; } ||
+       { [ "$exit_code" -ne 0 ] && [ "$partial_timeout" -ne 1 ]; }; then
     direction_failed=1
   fi
   if [ "$direction_failed" -eq 1 ]; then
