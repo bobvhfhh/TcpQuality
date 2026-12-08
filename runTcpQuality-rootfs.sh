@@ -377,6 +377,7 @@ terminate_child() {
 cleanup() {
   local i target
   set +e
+  UNMOUNT_FAILED=0
   terminate_child TERM
   if [ "$INTERRUPTED" -eq 0 ]; then
     persist_guest_outputs
@@ -404,7 +405,11 @@ cleanup() {
     fi
   done
   if [ -n "${RUNTIME_DIR:-}" ] && [ -d "$RUNTIME_DIR" ]; then
-    rm -rf -- "$RUNTIME_DIR"
+    if [ "$UNMOUNT_FAILED" -eq 0 ]; then
+      rm -rf -- "$RUNTIME_DIR"
+    else
+      echo "[!] 存在未卸载的挂载点，已保留临时目录: $RUNTIME_DIR" >&2
+    fi
   fi
   if [ "$CREATED_ROOTFS" -eq 1 ] &&
      { [ "$KEEP_ROOTFS" -eq 0 ] || [ "$INTERRUPTED" -eq 1 ]; } &&

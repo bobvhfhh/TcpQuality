@@ -40,7 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/run
 - `--no-rank-upload`：关闭报告上传和速度排名。
 - 国际互联探测包含 Telegram DC1–DC5；地址和端口从中央 `getNodes` 服务获取，中央服务每 5 分钟刷新一次，自动检测可用 IPv4/IPv6 并跳过不可用地址族。服务不可用时使用内置引导地址兜底。
 - `--province CODE`：仅检测指定省份，可重复；也支持 `-bj`、`-sh`、`-gd` 等省份简写。
-- `--debug`：保留临时文件并输出调试信息。
+- `--debug`：保留临时文件并输出调试信息；在线报告取得报告 ID 后会上传探测诊断包，排名会话状态/响应文件不纳入上传包，含当前会话 token 的诊断文件也会排除。
 
 普通三网测试会使用同一批节点额外识别 UDP 回程线路，并在终端和在线报告的“UDP回程”中显示 IPv4/IPv6 线路；不探测 UDP 延迟或丢包率。UDP 线路识别会增加测试时间，中间节点不响应时线路可能显示 `Hidden`。
 
@@ -56,7 +56,7 @@ nping 执行失败记录为 `NPING_ERROR`；IPv6 探测会在可获取二层路�
 
 ## 本地检查
 
-在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测、并发、国际互联和单线程测速分支，无需 root、真实网络或 rootfs：
+在仓库根目录运行以下检查；回归测试通过命令桩覆盖入口、参数、依赖、节点、路由、核心探测、并发、国际互联、单线程测速、报告诊断包凭证过滤和 rootfs 清理分支，无需 root、真实网络或 rootfs：
 
 ```bash
 bash tests/check.sh
@@ -64,6 +64,7 @@ bash tests/test-entry-and-args.sh
 bash tests/test-nodes-and-routes.sh
 bash tests/test-probes-and-workers.sh
 bash tests/test-international-and-speedtest.sh
+bash tests/test-report-upload-and-rootfs-cleanup.sh
 ```
 
 测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测及国际互联/测速测试默认使用 `artifacts/tmp/test-runs/`。

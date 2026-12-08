@@ -1942,6 +1942,43 @@ ensure_public_ips_for_rank() {
   fi
 }
 
+rank_session_token_for_debug_bundle() {
+  local token="${RANK_SESSION_TOKEN:-}" rank_row=""
+  if [ -z "$token" ] && [ -r "$RESULT_DIR/speedtest.state" ]; then
+    rank_row=$(awk -F '\t' '$1 == "RANK" { print $2; exit }' "$RESULT_DIR/speedtest.state")
+    if [ -n "$rank_row" ]; then
+      token=${rank_row#*|}
+      token=${token%%|*}
+    fi
+  fi
+  printf '%s' "$token"
+}
+
+filter_rank_token_from_debug_file_list() {
+  local base_dir="$1" list_file="$2" token="$3" file filtered_file grep_status
+  filtered_file="${list_file}.filtered"
+  : > "$filtered_file" || return 1
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    if [ -n "$token" ]; then
+      if grep -Fq -- "$token" "$base_dir/$file" 2>/dev/null; then
+        continue
+      else
+        grep_status=$?
+        [ "$grep_status" -eq 1 ] || continue
+      fi
+    fi
+    printf '%s\n' "$file" >> "$filtered_file" || {
+      rm -f "$filtered_file"
+      return 1
+    }
+  done < "$list_file"
+  mv -- "$filtered_file" "$list_file" || {
+    rm -f "$filtered_file"
+    return 1
+  }
+}
+
 upload_route_trace_bundle() {
   local report_id="$1" section="$2" prefix="$3" trace_glob bundle list_file manifest_file response_file endpoint http_code count
   trace_glob="$RESULT_DIR/${prefix}_trace_*"
@@ -1992,7 +2029,8 @@ upload_route_trace_bundles() {
 }
 
 upload_speedtest_debug_bundle() {
-  local report_id="$1" debug_dir="$RESULT_DIR/speedtest-debug" bundle response_file endpoint http_code
+  local report_id="$1" debug_dir="$RESULT_DIR/speedtest-debug" bundle list_file response_file endpoint http_code
+  local rank_session_token file
   [ -n "$report_id" ] || return 0
   [ -d "$debug_dir" ] || return 0
   find "$debug_dir" -type f | grep -q . || return 0
@@ -2001,9 +2039,21 @@ upload_speedtest_debug_bundle() {
 
   printf '{"reportId":"%s","generatedAt":"%s","type":"speedtest-debug"}\n' \
     "$report_id" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$debug_dir/manifest.json"
-  bundle=$(mktemp "${TMPDIR:-/tmp}/tcpquality-speedtest-debug.XXXXXX.tar.gz") || return 0
-  if ! tar -C "$debug_dir" -czf "$bundle" . 2>/dev/null; then
-    rm -f "$bundle"
+  list_file=$(mktemp "${TMPDIR:-/tmp}/tcpquality-speedtest-debug.XXXXXX.list") || return 0
+  while IFS= read -r file; do
+    printf '%s\n' "${file#"$debug_dir"/}"
+  done < <(find "$debug_dir" -type f) > "$list_file"
+  rank_session_token=$(rank_session_token_for_debug_bundle)
+  if ! filter_rank_token_from_debug_file_list "$debug_dir" "$list_file" "$rank_session_token"; then
+    rm -f "$list_file"
+    return 0
+  fi
+  bundle=$(mktemp "${TMPDIR:-/tmp}/tcpquality-speedtest-debug.XXXXXX.tar.gz") || {
+    rm -f "$list_file"
+    return 0
+  }
+  if ! tar -C "$debug_dir" -czf "$bundle" -T "$list_file" 2>/dev/null; then
+    rm -f "$bundle" "$list_file"
     return 0
   fi
 
@@ -2020,11 +2070,12 @@ upload_speedtest_debug_bundle() {
   elif [ "$DEBUG_MODE" -eq 1 ]; then
     printf '%s\n' "curl_failed" > "$RESULT_DIR/speedtest_debug_upload_http_code.txt"
   fi
-  rm -f "$bundle" "$response_file"
+  rm -f "$bundle" "$list_file" "$response_file"
 }
 
 upload_probe_debug_bundle() {
   local report_id="$1" bundle list_file response_file endpoint http_code count
+  local rank_session_token
   [ "${DEBUG_MODE:-0}" -eq 1 ] || return 0
   [ -n "$report_id" ] || return 0
   command -v tar >/dev/null 2>&1 || return 0
@@ -2046,13 +2097,18 @@ upload_probe_debug_bundle() {
         -o -name 'speedtest_debug_upload*.txt' \
         -o -name 'speedtest.log' \
         -o -name 'speedtest.progress' \
-        -o -name 'speedtest.state' \
         -o -name 'internet_*.ips' \
         -o -name 'internet_*.http' \) \
       -exec basename {} \;
     find "$RESULT_DIR" -maxdepth 2 -type f -path '*/speedtest.*/*' \
       | sed "s#^$RESULT_DIR/##"
   } | sort -u > "$list_file"
+  # speedtest.state and rank_session_response.json contain ranking credentials; neither is uploaded.
+  rank_session_token=$(rank_session_token_for_debug_bundle)
+  if ! filter_rank_token_from_debug_file_list "$RESULT_DIR" "$list_file" "$rank_session_token"; then
+    rm -f "$list_file"
+    return 0
+  fi
   count=$(wc -l < "$list_file" | tr -d ' ')
   [ "${count:-0}" -gt 0 ] 2>/dev/null || {
     rm -f "$list_file"
