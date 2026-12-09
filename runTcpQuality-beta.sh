@@ -28,6 +28,8 @@ trap cleanup EXIT
 entry="$tmp_dir/runTcpQuality.sh"
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
   "${ENTRY_BASE%/}/runTcpQuality.sh" -o "$entry"
+[ -s "$entry" ] || { echo "[X] 下载的主入口脚本内容为空" >&2; exit 1; }
+bash -n "$entry" || { echo "[X] 下载的主入口脚本语法无效" >&2; exit 2; }
 chmod 0755 "$entry"
 
 bash "$entry" "$@"

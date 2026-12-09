@@ -133,6 +133,8 @@ run_core_direct() {
     core="$TEMP_DIR/runTcpQuality-core.sh"
     curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
       "$RAW_BASE/runTcpQuality-core.sh" -o "$core"
+    [ -s "$core" ] || { echo "[X] 下载的 core 脚本内容为空" >&2; exit 1; }
+    bash -n "$core" || { echo "[X] 下载的 core 脚本语法无效" >&2; exit 2; }
     chmod 0755 "$core"
   fi
   if [ "${#CORE_ARGS[@]}" -gt 0 ]; then
@@ -193,8 +195,12 @@ rootfs_runner="$TEMP_DIR/runTcpQuality-rootfs.sh"
 core_script="$TEMP_DIR/runTcpQuality-core.sh"
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
   "$RAW_BASE/runTcpQuality-rootfs.sh" -o "$rootfs_runner"
+[ -s "$rootfs_runner" ] || { echo "[X] 下载的 rootfs 运行器内容为空" >&2; exit 1; }
+bash -n "$rootfs_runner" || { echo "[X] 下载的 rootfs 运行器语法无效" >&2; exit 2; }
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
   "$RAW_BASE/runTcpQuality-core.sh" -o "$core_script"
+[ -s "$core_script" ] || { echo "[X] 下载的 core 脚本内容为空" >&2; exit 1; }
+bash -n "$core_script" || { echo "[X] 下载的 core 脚本语法无效" >&2; exit 2; }
 chmod 0755 "$rootfs_runner" "$core_script"
 export TCPQUALITY_CORE_SCRIPT="$core_script"
 run_rootfs "$rootfs_runner" "${ROOTFS_EXTRA_ARGS[@]}"

@@ -225,6 +225,8 @@ esac
 [ -z "$ROOTFS_SHA256" ] || [ -n "$ROOTFS_URL" ] ||
   die "--sha256 只能与 --url 一起使用"
 [ -f "$TARGET_SCRIPT" ] || die "找不到 $TARGET_SCRIPT"
+[ -s "$TARGET_SCRIPT" ] || die "主脚本内容为空: $TARGET_SCRIPT"
+bash -n "$TARGET_SCRIPT" || { echo "[X] 主脚本语法无效: $TARGET_SCRIPT" >&2; exit 2; }
 [ -f "$SELF_SCRIPT" ] || die "找不到 $SELF_SCRIPT"
 [ "$(id -u)" -eq 0 ] || die "rootfs/chroot 运行需要 root 权限"
 [ "$(uname -s)" = Linux ] || die "rootfs/chroot 模式仅支持 Linux；macOS/Windows 请使用 Docker 开发模式"

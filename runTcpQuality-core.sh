@@ -56,6 +56,8 @@ bootstrap_nixos_environment() {
     curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
       "${raw_base%/}/runTcpQuality-core.sh" -o "$temp_script"
   fi
+  [ -s "$temp_script" ] || { echo "[X] NixOS core 脚本内容为空" >&2; exit 1; }
+  bash -n "$temp_script" || { echo "[X] NixOS core 脚本语法无效" >&2; exit 2; }
   chmod 0755 "$temp_script"
 
   nix_packages=(

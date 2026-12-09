@@ -167,6 +167,145 @@ test_entry_download_failure() {
   [ ! -f "$R1_CASE_DIR/core.args" ] || fail 'core ran after download failure'
   assert_no_entry_temps
 }
+
+# curl 桩以成功状态复制 fixture，覆盖 HTTP 200 但内容为空或语法无效的响应。
+write_invalid_download() {
+  local target="$1" mode="$2"
+  case "$mode" in
+    empty) : > "$target" ;;
+    invalid_syntax)
+      printf ': > "$R1_CASE_DIR/partial.executed"\nif then\n' > "$target"
+      ;;
+    *) fail "unknown download fixture: $mode" ;;
+  esac
+}
+
+assert_no_download_temps() {
+  local path
+  for path in "$TMPDIR"/tcpquality-entry.* "$TMPDIR"/tcpquality-beta-entry.* \
+    "$TMPDIR"/tcpquality-nixos.*.sh "$TMPDIR"/tcpquality-runtime.* "$TMPDIR"/tcpquality-rootfs.*; do
+    [ ! -e "$path" ] || fail "download temporary path retained: $path"
+  done
+}
+
+assert_script_rejected() {
+  local status="$1" mode="$2" log="$3"
+  [ "$status" -ne 0 ] || fail "$mode script was accepted"
+  case "$mode" in
+    empty) grep -q '内容为空' "$log" || fail 'empty-content diagnostic absent' ;;
+    invalid_syntax) grep -q '语法无效' "$log" || fail 'invalid-syntax diagnostic absent' ;;
+  esac
+  [ ! -e "$R1_CASE_DIR/partial.executed" ] || fail 'script prefix ran before syntax validation'
+  [ ! -e "$R1_CASE_DIR/core.args" ] || fail 'core ran after script validation failed'
+  [ ! -e "$R1_CASE_DIR/rootfs.args" ] || fail 'rootfs runner ran after script validation failed'
+  [ ! -s "$R1_CASE_DIR/nix.args" ] || fail 'Nix started after script validation failed'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'elevation started after script validation failed'
+  assert_no_download_temps
+}
+
+assert_entry_download_rejected() {
+  local route="$1" mode="$2" status=0
+  prepare_entry
+  local -a args=(--province '北京 河北')
+  case "$route" in
+    direct)
+      args=(--no-rootfs "${args[@]}")
+      write_invalid_download "$R1_CASE_DIR/download/core.sh" "$mode"
+      ;;
+    rootfs_runner) write_invalid_download "$R1_CASE_DIR/download/rootfs.sh" "$mode" ;;
+    rootfs_core) write_invalid_download "$R1_CASE_DIR/download/core.sh" "$mode" ;;
+    *) fail "unknown entry route: $route" ;;
+  esac
+  R1_FAKE_UID=0 bash "$R1_CASE_DIR/entry/runTcpQuality.sh" "${args[@]}" \
+    > "$R1_CASE_DIR/download.out" 2>&1 || status=$?
+  [ -s "$R1_CASE_DIR/curl.urls" ] || fail 'download validation path was not exercised'
+  assert_script_rejected "$status" "$mode" "$R1_CASE_DIR/download.out"
+}
+
+test_direct_download_rejects_empty() { assert_entry_download_rejected direct empty; }
+test_direct_download_rejects_invalid_syntax() { assert_entry_download_rejected direct invalid_syntax; }
+test_rootfs_download_rejects_empty_runner() { assert_entry_download_rejected rootfs_runner empty; }
+test_rootfs_download_rejects_invalid_runner() { assert_entry_download_rejected rootfs_runner invalid_syntax; }
+test_rootfs_download_rejects_empty_core() { assert_entry_download_rejected rootfs_core empty; }
+test_rootfs_download_rejects_invalid_core() { assert_entry_download_rejected rootfs_core invalid_syntax; }
+
+test_direct_download_valid_script_preserves_arguments() {
+  prepare_entry
+  bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --no-rootfs --province '北京 河北' --no-rank-upload
+  assert_equal "$(cat "$R1_CASE_DIR/core.args")" $'--province\n北京 河北\n--no-rank-upload'
+  assert_no_download_temps
+}
+
+test_rootfs_download_valid_scripts_preserve_arguments() {
+  prepare_entry
+  R1_FAKE_UID=0 bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --province '北京 河北' --no-rank-upload
+  assert_equal "$(cat "$R1_CASE_DIR/rootfs.args")" $'--distro\ndebian\n--\n--province\n北京 河北\n--no-rank-upload'
+  assert_equal "$(wc -l < "$R1_CASE_DIR/curl.urls" | tr -d ' ')" 2
+  assert_no_download_temps
+}
+
+assert_beta_download_rejected() {
+  local mode="$1" status=0
+  prepare_entry
+  R8_ENTRY_DOWNLOAD_MODE="$mode" bash "$REPO_ROOT/runTcpQuality-beta.sh" --no-rootfs --intl \
+    > "$R1_CASE_DIR/download.out" 2>&1 || status=$?
+  [ -s "$R1_CASE_DIR/curl.urls" ] || fail 'beta did not download its entry'
+  assert_script_rejected "$status" "$mode" "$R1_CASE_DIR/download.out"
+}
+test_beta_download_rejects_empty() { assert_beta_download_rejected empty; }
+test_beta_download_rejects_invalid_syntax() { assert_beta_download_rejected invalid_syntax; }
+test_beta_valid_download_preserves_arguments() {
+  prepare_entry
+  bash "$REPO_ROOT/runTcpQuality-beta.sh" --no-rootfs --province '北京 河北' --no-rank-upload
+  assert_equal "$(cat "$R1_CASE_DIR/core.args")" $'--province\n北京 河北\n--no-rank-upload'
+  assert_no_download_temps
+}
+
+assert_nix_stream_download_rejected() {
+  local mode="$1" status=0
+  prepare_entry
+  write_invalid_download "$R1_CASE_DIR/download/core.sh" "$mode"
+  TCPQUALITY_NIX_BOOTSTRAPPED=0 R1_FAKE_UID=0 R1_NIX_RUN_COMMAND=1 \
+    bash <(cat "$0") --nix-bootstrap > "$R1_CASE_DIR/download.out" 2>&1 || status=$?
+  [ -s "$R1_CASE_DIR/curl.urls" ] || fail 'Nix stream did not download core'
+  assert_script_rejected "$status" "$mode" "$R1_CASE_DIR/download.out"
+}
+test_nix_stream_download_rejects_empty() { assert_nix_stream_download_rejected empty; }
+test_nix_stream_download_rejects_invalid_syntax() { assert_nix_stream_download_rejected invalid_syntax; }
+test_nix_stream_valid_download_preserves_arguments() {
+  prepare_entry
+  TCPQUALITY_NIX_BOOTSTRAPPED=0 R1_FAKE_UID=0 R1_NIX_RUN_COMMAND=1 \
+    bash <(cat "$0") --nix-bootstrap -v4 --province '北京 河北' > "$R1_CASE_DIR/download.out" 2>&1
+  assert_equal "$(cat "$R1_CASE_DIR/core.args")" $'-v4\n--province\n北京 河北'
+  assert_no_download_temps
+}
+
+prepare_rootfs_target_validation() {
+  prepare_entry
+  # 执行实际参数解析与 TARGET_SCRIPT 校验，在权限/挂载准备之前接入目标脚本。
+  sed '/^\[ "$(id -u)" -eq 0 \]/,$d' "$REPO_ROOT/runTcpQuality-rootfs.sh" \
+    > "$R1_CASE_DIR/entry/runTcpQuality-rootfs.sh"
+  printf '\nbash "$TARGET_SCRIPT" "$@"\n' >> "$R1_CASE_DIR/entry/runTcpQuality-rootfs.sh"
+}
+assert_rootfs_target_rejected() {
+  local mode="$1" status=0
+  prepare_rootfs_target_validation
+  write_invalid_download "$R1_CASE_DIR/download/core.sh" "$mode"
+  TCPQUALITY_CORE_SCRIPT="$R1_CASE_DIR/download/core.sh" \
+    bash "$R1_CASE_DIR/entry/runTcpQuality-rootfs.sh" -- --province '北京 河北' \
+    > "$R1_CASE_DIR/download.out" 2>&1 || status=$?
+  assert_script_rejected "$status" "$mode" "$R1_CASE_DIR/download.out"
+}
+test_rootfs_target_rejects_empty() { assert_rootfs_target_rejected empty; }
+test_rootfs_target_rejects_invalid_syntax() { assert_rootfs_target_rejected invalid_syntax; }
+test_rootfs_valid_target_preserves_arguments() {
+  prepare_rootfs_target_validation
+  TCPQUALITY_CORE_SCRIPT="$R1_CASE_DIR/download/core.sh" \
+    bash "$R1_CASE_DIR/entry/runTcpQuality-rootfs.sh" -- --province '北京 河北' --no-rank-upload
+  assert_equal "$(cat "$R1_CASE_DIR/core.args")" $'--province\n北京 河北\n--no-rank-upload'
+  assert_no_download_temps
+}
+
 prepare_readme_quick_start() {
   prepare_entry
   awk '
@@ -545,10 +684,13 @@ EOF
 }
 
 if [ "${1:-}" = --nix-bootstrap ]; then
-  load_core
+  # 只加载真实 Nix 引导定义，避免主流程初始化创建结果目录。
+  source <(sed '/^bootstrap_nixos_environment /,$d' "$CORE_SOURCE")
   is_nixos() { return 0; }
   mktemp() { command mktemp "$TMPDIR/tcpquality-nixos.XXXXXX.sh"; }
-  bootstrap_nixos_environment -v4
+  shift
+  [ "$#" -gt 0 ] || set -- -v4
+  bootstrap_nixos_environment "$@"
   fail 'Nix bootstrap returned to the original main process'
 fi
 if [ "${1:-}" = --missing-dependency ]; then
@@ -655,6 +797,17 @@ tests=(
   test_international_appended test_upload_optout_order test_route_protocols
   test_entry_local_arguments test_entry_download_cleanup test_entry_failure_cleanup
   test_entry_download_failure
+  test_direct_download_rejects_empty test_direct_download_rejects_invalid_syntax
+  test_direct_download_valid_script_preserves_arguments
+  test_rootfs_download_rejects_empty_runner test_rootfs_download_rejects_invalid_runner
+  test_rootfs_download_rejects_empty_core test_rootfs_download_rejects_invalid_core
+  test_rootfs_download_valid_scripts_preserve_arguments
+  test_beta_download_rejects_empty test_beta_download_rejects_invalid_syntax
+  test_beta_valid_download_preserves_arguments
+  test_nix_stream_download_rejects_empty test_nix_stream_download_rejects_invalid_syntax
+  test_nix_stream_valid_download_preserves_arguments
+  test_rootfs_target_rejects_empty test_rootfs_target_rejects_invalid_syntax
+  test_rootfs_valid_target_preserves_arguments
   test_readme_download_http_failure test_readme_download_partial_failure
   test_readme_download_empty_response test_readme_download_invalid_syntax
   test_readme_help_uses_configured_remote_core
