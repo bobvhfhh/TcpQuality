@@ -5,9 +5,19 @@ TCP 质量检测脚本，默认检测全国三网运营商节点。
 ## 快速运行
 
 ```bash
-TCPQUALITY_RAW_BASE=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main \
-  bash <(curl -fsSL https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh)
+(
+  raw_base=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main
+  entry_script=$(mktemp "${TMPDIR:-/tmp}/tcpquality-entry.XXXXXX") || exit
+  trap 'rm -f -- "$entry_script"' EXIT
+  curl -fsSL --connect-timeout 15 --max-time 120 "$raw_base/runTcpQuality.sh" -o "$entry_script" &&
+    [ -s "$entry_script" ] &&
+    bash -n "$entry_script" &&
+    grep -q 'run_rootfs "\$rootfs_runner"' "$entry_script" &&
+    TCPQUALITY_RAW_BASE="$raw_base" bash "$entry_script"
+)
 ```
+
+需要指定检测参数时，将参数加在 `TCPQUALITY_RAW_BASE="$raw_base" bash "$entry_script"` 后，例如 `--help` 或 `-v4 --intl`。入口脚本下载完成后才会执行，下载失败或中途断开会返回非零状态并清理临时文件。
 
 探测节点与单线程测速继续使用上游配置。在线报告由本分支提交至 `tcpquality.org`。
 持有报告链接的人可以查看其中的测速结果。可用 `TCPQUALITY_REPORT_API` 覆盖上传地址。

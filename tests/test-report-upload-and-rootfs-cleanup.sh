@@ -216,6 +216,33 @@ test_rootfs_partial_output_move_retries_without_overwrite() {
   [ ! -d "$RUNTIME_DIR" ] || fail 'partial move retry retained runtime'
 }
 
+test_rootfs_interrupted_cleanup_persists_outputs() {
+  setup_rootfs_output_case
+  INTERRUPTED=1
+  cleanup > "$R5_CASE_DIR/cleanup.log" 2>&1
+  assert_equal "$OUTPUTS_PERSISTED" 1
+  assert_equal "$(cat "$OUTPUT_DIR/report.csv")" 'original CSV'
+  assert_equal "$(cat "$OUTPUT_DIR/probe.log")" 'original log'
+  [ ! -d "$RUNTIME_DIR" ] || fail 'interrupted cleanup retained already saved outputs'
+}
+
+test_rootfs_interrupted_move_failure_retains_and_retries() {
+  setup_rootfs_output_case
+  INTERRUPTED=1
+  mv() { return 17; }
+  cleanup > "$R5_CASE_DIR/cleanup.log" 2>&1
+  assert_equal "$OUTPUTS_PERSISTED" 0
+  assert_equal "$OUTPUTS_PERSIST_FAILED" 1
+  assert_equal "$(cat "$GUEST_TMP_HOST/report.csv")" 'original CSV'
+  assert_equal "$(cat "$GUEST_TMP_HOST/probe.log")" 'original log'
+  grep -Fq "$RUNTIME_DIR" "$R5_CASE_DIR/cleanup.log" || fail 'missing interrupted output recovery path'
+  unset -f mv
+  cleanup
+  assert_equal "$OUTPUTS_PERSISTED" 1
+  assert_equal "$(cat "$OUTPUT_DIR/report.csv")" 'original CSV'
+  [ ! -d "$RUNTIME_DIR" ] || fail 'interrupted persistence retry retained runtime'
+}
+
 prepare_rootfs_guest_wrapper() {
   # 运行实际 trap、cleanup 和 guest 启动段，替代准备 rootfs/挂载的特权步骤。
   local wrapper="$R5_CASE_DIR/wrapper.sh"
@@ -268,6 +295,7 @@ EOF
   [ "$elapsed" -lt 3000 ] || fail "wrapper took too long to stop: ${elapsed}ms"
   assert_equal "$status" 143
   assert_equal "$(cat "$R5_CASE_DIR/guest.signal")" TERM
+  assert_equal "$(cat "$R5_CASE_DIR/output/report.csv")" 'guest result'
 }
 
 test_rootfs_guest_exit_code_survives_persist_failure() {
@@ -304,6 +332,8 @@ tests=(
   test_rootfs_output_move_failure_retains_and_retries
   test_rootfs_output_mkdir_failure_retains
   test_rootfs_partial_output_move_retries_without_overwrite
+  test_rootfs_interrupted_cleanup_persists_outputs
+  test_rootfs_interrupted_move_failure_retains_and_retries
   test_rootfs_guest_term_stops_promptly
   test_rootfs_guest_exit_code_survives_persist_failure
 )

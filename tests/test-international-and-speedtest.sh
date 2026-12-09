@@ -185,6 +185,40 @@ test_iperf_reverse_tcp_info() {
   assert_equal "$(cut -d'|' -f1-2 "$R4_CASE_DIR/iperf.calls")" '4|download'
   assert_equal "$(cut -d'|' -f1 "$RESULT_DIR/international_latency_4_download_1")" OK
 }
+test_iperf_reverse_retains_latest_tcp_info_sample() {
+  setup_iperf
+  R4_HAS_SS=1
+  eval "$(declare -f iperf3 | sed '1s/iperf3/fixture_iperf3/')"
+  iperf3() {
+    fixture_iperf3 "$@" | sed 's/"mean_rtt":25000/"mean_rtt":0/g; s/"rtt":25000/"rtt":0/g'
+    local attempt
+    for attempt in {1..100}; do
+      [ ! -e "$R4_CASE_DIR/ss.finished" ] || return 0
+      sleep 0.02
+    done
+    return 1
+  }
+  ss() {
+    local count=0 rtt
+    [ ! -f "$R4_CASE_DIR/ss.calls" ] || read -r count < "$R4_CASE_DIR/ss.calls"
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$R4_CASE_DIR/ss.calls"
+    case "$count" in
+      1) rtt=17.5 ;;
+      2) rtt=19.5 ;;
+      *) : > "$R4_CASE_DIR/ss.finished"; return 0 ;;
+    esac
+    printf 'ESTAB 0 0 1.0.0.1:40000 8.8.8.8:5201\n cubic rtt:%s/1 bytes_received:625000\n' "$rtt"
+  }
+  run_iperf 4 download
+  [ "$(cat "$R4_CASE_DIR/ss.calls")" -ge 3 ] || fail 'fixture did not close the sampled connection'
+  assert_equal "$(cut -d'|' -f1 "$RESULT_DIR/international_latency_4_download_1")" OK
+  assert_equal "$(cut -d'|' -f9 "$RESULT_DIR/international_latency_4_download_1")" 19.500
+}
+test_iperf_nonzero_exit_upload() { assert_iperf_failure 17 upload 1; }
+test_iperf_nonzero_exit_download() { assert_iperf_failure 17 download 1; }
+test_iperf_signal_exit_upload() { assert_iperf_failure 143 upload 0; }
+test_iperf_signal_exit_download() { assert_iperf_failure 143 download 0; }
 test_iperf_ipv6_ports() {
   setup_iperf
   run_iperf 6 download
@@ -676,7 +710,9 @@ tests=(
   test_apple6_unterminated_row test_apple6_crlf test_apple6_nonpublic_addresses
   test_iperf_timeout_upload test_iperf_killed_upload test_iperf_timeout_download test_iperf_killed_download
   test_iperf_direct_timeout_upload test_iperf_direct_killed_upload test_iperf_wait_timeout_download test_iperf_wait_killed_download
-  test_iperf_success test_iperf_reverse_tcp_info test_iperf_ipv6_ports test_iperf_stops_on_success test_iperf_retries_after_timeout
+  test_iperf_success test_iperf_reverse_tcp_info test_iperf_reverse_retains_latest_tcp_info_sample
+  test_iperf_nonzero_exit_upload test_iperf_nonzero_exit_download test_iperf_signal_exit_upload test_iperf_signal_exit_download
+  test_iperf_ipv6_ports test_iperf_stops_on_success test_iperf_retries_after_timeout
   test_iperf_primary_fallback_limits test_iperf_refusal_limit test_iperf_unreachable_stops
   test_iperf_shared_deadline test_iperf_remaining_timeout
   test_apple_download_http500 test_apple_upload_http500 test_apple_download_reset test_apple_upload_reset

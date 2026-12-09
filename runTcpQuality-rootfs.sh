@@ -391,9 +391,7 @@ cleanup() {
   set +e
   UNMOUNT_FAILED=0
   terminate_child TERM
-  if [ "$INTERRUPTED" -eq 0 ]; then
-    persist_guest_outputs
-  fi
+  persist_guest_outputs
   if [ -n "${DOCKER_CID:-}" ]; then
     docker rm -f "$DOCKER_CID" >/dev/null 2>&1 || true
     DOCKER_CID=""

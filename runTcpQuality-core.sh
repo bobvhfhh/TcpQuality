@@ -4182,7 +4182,7 @@ international_latency_test_one() {
   local fallback_v6_host="${12:-}" fallback_v6_base_port="${13:-}"
   local deadline="${14:-}" primary_deadline remaining attempt_timeout refused_count=0 error_lower
   local outfile="${RESULT_DIR}/international_latency_${family}_${direction}_${idx}"
-  local ip="" port="" json err_file rtt_us tcp_rtt_ms latency="-" retransmits="-" candidate_retransmits="" status="FAIL"
+  local ip="" port="" json err_file rtt_us tcp_rtt_ms tcp_rtt_sample latency="-" retransmits="-" candidate_retransmits="" status="FAIL"
   local first_port last_port attempt=0 error_reason="" iperf_pid iperf_status
   local -a iperf_direction_args=()
 
@@ -4265,8 +4265,10 @@ international_latency_test_one() {
       fi
       iperf_pid=$!
       while kill -0 "${iperf_pid}" 2>/dev/null; do
-        tcp_rtt_ms=$(tcp_info_rtt_ms "$ip" "$port" || true)
-        [[ "${tcp_rtt_ms}" =~ ^[0-9]+([.][0-9]+)?$ ]] || tcp_rtt_ms=""
+        tcp_rtt_sample=$(tcp_info_rtt_ms "$ip" "$port" || true)
+        if [[ "${tcp_rtt_sample}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+          tcp_rtt_ms="$tcp_rtt_sample"
+        fi
         sleep 0.2
       done
       wait "${iperf_pid}" || iperf_status=$?
@@ -4302,7 +4304,7 @@ international_latency_test_one() {
     fi
     if [ "$iperf_status" -eq 124 ] || [ "$iperf_status" -eq 137 ]; then
       error_reason="iperf3-exit-${iperf_status}${error_reason:+: $error_reason}"
-    elif jq -e '(.error? // "") == "" and (((.start.connected // []) | length) > 0)' "$json" >/dev/null 2>&1; then
+    elif [ "$iperf_status" -eq 0 ] && jq -e '(.error? // "") == "" and (((.start.connected // []) | length) > 0)' "$json" >/dev/null 2>&1; then
       if [[ "$direction" = "download" && "$tcp_rtt_ms" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
         latency=$(awk -v ms="$tcp_rtt_ms" 'BEGIN { printf "%.3f", ms }')
       elif [[ "$rtt_us" =~ ^[0-9]+([.][0-9]+)?$ ]] && [ "$(awk -v us="$rtt_us" 'BEGIN { print (us > 0) ? 1 : 0 }')" -eq 1 ]; then

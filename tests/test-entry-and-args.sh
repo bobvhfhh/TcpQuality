@@ -166,6 +166,67 @@ test_entry_download_failure() {
   [ ! -f "$R1_CASE_DIR/core.args" ] || fail 'core ran after download failure'
   assert_no_entry_temps
 }
+prepare_readme_quick_start() {
+  prepare_entry
+  awk '
+    /^```bash$/ && !seen { seen=1; inside=1; next }
+    /^```$/ && inside { exit }
+    inside { print }
+  ' "$REPO_ROOT/README.md" | sed 's/bash "\$entry_script"$/bash "$entry_script" "$@"/' > "$R1_CASE_DIR/quick-start.sh"
+  [ -s "$R1_CASE_DIR/quick-start.sh" ] || fail 'README quick start is empty'
+}
+
+assert_readme_download_rejected() {
+  local mode="$1" expected="$2"
+  prepare_readme_quick_start
+  local status
+  if R8_ENTRY_DOWNLOAD_MODE="$mode" bash "$R1_CASE_DIR/quick-start.sh" --help > "$R1_CASE_DIR/stream.out" 2>&1; then
+    fail "README executed an unsuccessful download: $mode"
+  else
+    status=$?
+  fi
+  assert_equal "$status" "$expected"
+  [ ! -f "$R1_CASE_DIR/partial.executed" ] || fail 'README executed a partial script'
+  [ ! -f "$R1_CASE_DIR/core.args" ] || fail 'README started core after a rejected download'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README elevated after a rejected download'
+  assert_no_entry_temps
+}
+test_readme_download_http_failure() { assert_readme_download_rejected http_failure 22; }
+test_readme_download_partial_failure() { assert_readme_download_rejected partial_failure 18; }
+test_readme_download_empty_response() { assert_readme_download_rejected empty 1; }
+test_readme_download_invalid_syntax() { assert_readme_download_rejected invalid_syntax 2; }
+
+test_readme_help_uses_configured_remote_core() {
+  prepare_readme_quick_start
+  cp "$REPO_ROOT/runTcpQuality-core.sh" "$R1_CASE_DIR/download/core.sh"
+  (cd "$REPO_ROOT" && bash "$R1_CASE_DIR/quick-start.sh" --help) > "$R1_CASE_DIR/help.out"
+  grep -q -- '--count' "$R1_CASE_DIR/help.out" || fail 'README help did not run the downloaded core'
+  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" $'https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh\nhttps://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-core.sh'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README help requested elevation'
+  assert_no_entry_temps
+}
+
+assert_readme_entry_flow() {
+  local system="$1" uid="$2" status=0
+  shift 2
+  prepare_readme_quick_start
+  R1_FAKE_SYSTEM="$system" R1_FAKE_UID="$uid" R1_CORE_EXIT=17 \
+    bash "$R1_CASE_DIR/quick-start.sh" "$@" > "$R1_CASE_DIR/quick-start.out" 2>&1 || status=$?
+  assert_equal "$status" 17
+  if [ "$system" = Linux ] && [ "${1:-}" != --no-rootfs ]; then
+    assert_equal "$(cat "$R1_CASE_DIR/rootfs.args")" $'--distro\ndebian\n--\n-v4'
+    [ "$uid" -eq 0 ] || [ -s "$R1_CASE_DIR/sudo.args" ] || fail 'README rootfs did not elevate'
+  else
+    assert_equal "$(cat "$R1_CASE_DIR/core.args")" -v4
+    assert_equal "$(cat "$R1_CASE_DIR/raw-base")" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main
+    [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README direct core flow requested rootfs elevation'
+  fi
+  assert_no_entry_temps
+}
+test_readme_rootfs_sudo_flow() { assert_readme_entry_flow Linux 1000 -v4; }
+test_readme_rootfs_root_flow() { assert_readme_entry_flow Linux 0 -v4; }
+test_readme_no_rootfs_flow() { assert_readme_entry_flow Linux 1000 --no-rootfs -v4; }
+test_readme_non_linux_flow() { assert_readme_entry_flow Darwin 1000 -v4; }
 test_entry_rootfs_cleanup() {
   prepare_entry
   R1_FAKE_UID=0 bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-distro alpine --debug-rootfs --allow-speedtest-staged -- -v6 --intl
@@ -464,6 +525,20 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 printf '%s\n' "$url" >> "$R1_CASE_DIR/curl.urls"
+if [[ "$url" = */runTcpQuality.sh ]]; then
+  case "${R8_ENTRY_DOWNLOAD_MODE:-success}" in
+    http_failure) exit 22 ;;
+    partial_failure)
+      printf ': > "$R1_CASE_DIR/partial.executed"\n' > "$output"
+      exit 18
+      ;;
+    empty) : > "$output"; exit 0 ;;
+    invalid_syntax)
+      printf ': > "$R1_CASE_DIR/partial.executed"\nif then\n' > "$output"
+      exit 0
+      ;;
+  esac
+fi
 [ "${R1_CURL_EXIT:-0}" -eq 0 ] || exit "$R1_CURL_EXIT"
 case "$url" in
   */runTcpQuality-core.sh) cp "$R1_CASE_DIR/download/core.sh" "$output" ;;
@@ -519,7 +594,12 @@ tests=(
   test_invalid_arguments test_mode_combinations test_international_only
   test_international_appended test_upload_optout_order test_route_protocols
   test_entry_local_arguments test_entry_download_cleanup test_entry_failure_cleanup
-  test_entry_download_failure test_entry_rootfs_cleanup test_sudo_preserves_local_scripts
+  test_entry_download_failure
+  test_readme_download_http_failure test_readme_download_partial_failure
+  test_readme_download_empty_response test_readme_download_invalid_syntax
+  test_readme_help_uses_configured_remote_core
+  test_readme_rootfs_sudo_flow test_readme_rootfs_root_flow test_readme_no_rootfs_flow test_readme_non_linux_flow
+  test_entry_rootfs_cleanup test_sudo_preserves_local_scripts
   test_sudo_process_substitution_cleanup test_sudo_failure_cleanup
   test_entry_help_without_dependencies test_entry_distro_rejected test_entry_raw_base_fallback
   test_entry_non_linux_fallback test_beta_exit_and_cleanup test_nix_failure_cleanup

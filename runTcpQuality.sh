@@ -2,7 +2,7 @@
 # ningyvu 于 2026-12-01 修改，以接入 tcpquality.org 报告服务。
 #
 # TcpQuality 默认入口。
-#   bash <(curl -fsSL https://raw.githubusercontent.com/ningyvu/TcpQuality/main/runTcpQuality.sh)
+#   参见 README「快速运行」：先完整下载入口，再运行，保留下载失败状态。
 #
 # 默认进入临时 Debian rootfs + chroot 后运行 runTcpQuality-core.sh。
 # 使用 --no-rootfs 可直接在宿主环境运行 core，便于调试。
