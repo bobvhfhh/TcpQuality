@@ -312,45 +312,54 @@ prepare_readme_quick_start() {
     /^```bash$/ && !seen { seen=1; inside=1; next }
     /^```$/ && inside { exit }
     inside { print }
-  ' "$REPO_ROOT/README.md" | sed 's/bash "\$entry_script"$/bash "$entry_script" "$@"/' > "$R1_CASE_DIR/quick-start.sh"
+  ' "$REPO_ROOT/README.md" | sed 's|bash TcpQuality/runTcpQuality.sh$|bash TcpQuality/runTcpQuality.sh "$@"|' > "$R1_CASE_DIR/quick-start.sh"
   [ -s "$R1_CASE_DIR/quick-start.sh" ] || fail 'README quick start is empty'
 }
 
-assert_readme_download_rejected() {
-  local mode="$1" expected="$2"
+run_readme_quick_start() {
+  (cd "$R1_CASE_DIR" && bash "$R1_CASE_DIR/quick-start.sh" "$@")
+}
+
+test_readme_clone_failure_stops_execution() {
   prepare_readme_quick_start
-  local status
-  if R8_ENTRY_DOWNLOAD_MODE="$mode" bash "$R1_CASE_DIR/quick-start.sh" --help > "$R1_CASE_DIR/stream.out" 2>&1; then
-    fail "README executed an unsuccessful download: $mode"
-  else
-    status=$?
-  fi
-  assert_equal "$status" "$expected"
-  [ ! -f "$R1_CASE_DIR/partial.executed" ] || fail 'README executed a partial script'
-  [ ! -f "$R1_CASE_DIR/core.args" ] || fail 'README started core after a rejected download'
-  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README elevated after a rejected download'
+  local status=0
+  R1_GIT_EXIT=128 run_readme_quick_start --help > "$R1_CASE_DIR/clone.out" 2>&1 || status=$?
+  assert_equal "$status" 128
+  [ ! -f "$R1_CASE_DIR/core.args" ] || fail 'README started core after clone failed'
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'README downloaded a script after clone failed'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README elevated after clone failed'
   assert_no_entry_temps
 }
-test_readme_download_http_failure() { assert_readme_download_rejected http_failure 22; }
-test_readme_download_partial_failure() { assert_readme_download_rejected partial_failure 18; }
-test_readme_download_empty_response() { assert_readme_download_rejected empty 1; }
-test_readme_download_invalid_syntax() { assert_readme_download_rejected invalid_syntax 2; }
+test_readme_existing_directory_stops_execution() {
+  prepare_readme_quick_start
+  mkdir "$R1_CASE_DIR/TcpQuality"
+  printf ': > "$R1_CASE_DIR/partial.executed"\n' > "$R1_CASE_DIR/TcpQuality/runTcpQuality.sh"
+  printf 'existing data\n' > "$R1_CASE_DIR/TcpQuality/keep.txt"
+  local status=0
+  run_readme_quick_start --help > "$R1_CASE_DIR/clone.out" 2>&1 || status=$?
+  assert_equal "$status" 128
+  [ ! -e "$R1_CASE_DIR/partial.executed" ] || fail 'README ran an existing entry after clone failed'
+  assert_equal "$(cat "$R1_CASE_DIR/TcpQuality/keep.txt")" 'existing data'
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'README downloaded scripts after destination conflict'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README elevated after destination conflict'
+  assert_no_entry_temps
+}
 
-test_readme_help_uses_configured_remote_core() {
+test_readme_help_uses_cloned_core() {
   prepare_readme_quick_start
   cp "$REPO_ROOT/runTcpQuality-core.sh" "$R1_CASE_DIR/download/core.sh"
-  (cd "$REPO_ROOT" && bash "$R1_CASE_DIR/quick-start.sh" --help) > "$R1_CASE_DIR/help.out"
-  grep -q -- '--count' "$R1_CASE_DIR/help.out" || fail 'README help did not run the downloaded core'
-  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" $'https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh\nhttps://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-core.sh'
+  run_readme_quick_start --help > "$R1_CASE_DIR/help.out"
+  grep -q -- '--count' "$R1_CASE_DIR/help.out" || fail 'README help did not run the cloned core'
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'README help replaced cloned scripts with downloads'
   [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README help requested elevation'
   assert_no_entry_temps
 }
-test_readme_rootfs_help_uses_configured_remote_runner() {
+test_readme_rootfs_help_uses_cloned_runner() {
   prepare_readme_quick_start
   cp "$REPO_ROOT/runTcpQuality-rootfs.sh" "$R1_CASE_DIR/download/rootfs.sh"
-  (cd "$REPO_ROOT" && bash "$R1_CASE_DIR/quick-start.sh" --rootfs-help) > "$R1_CASE_DIR/rootfs-help.out"
-  grep -q -- '--distro debian|alpine' "$R1_CASE_DIR/rootfs-help.out" || fail 'README rootfs help did not run the downloaded rootfs runner'
-  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" $'https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh\nhttps://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-rootfs.sh'
+  run_readme_quick_start --rootfs-help > "$R1_CASE_DIR/rootfs-help.out"
+  grep -q -- '--distro debian|alpine' "$R1_CASE_DIR/rootfs-help.out" || fail 'README rootfs help did not run the cloned runner'
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'README rootfs help replaced the cloned runner with a download'
   [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README rootfs help requested elevation'
   assert_no_entry_temps
 }
@@ -401,7 +410,7 @@ assert_readme_entry_flow() {
   shift 2
   prepare_readme_quick_start
   R1_FAKE_SYSTEM="$system" R1_FAKE_UID="$uid" R1_CORE_EXIT=17 \
-    bash "$R1_CASE_DIR/quick-start.sh" "$@" > "$R1_CASE_DIR/quick-start.out" 2>&1 || status=$?
+    run_readme_quick_start "$@" > "$R1_CASE_DIR/quick-start.out" 2>&1 || status=$?
   assert_equal "$status" 17
   if [ "$system" = Linux ] && [ "${1:-}" != --no-rootfs ]; then
     assert_equal "$(cat "$R1_CASE_DIR/rootfs.args")" $'--distro\ndebian\n--\n-v4'
@@ -411,6 +420,7 @@ assert_readme_entry_flow() {
     assert_equal "$(cat "$R1_CASE_DIR/raw-base")" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main
     [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README direct core flow requested rootfs elevation'
   fi
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'README entry flow downloaded scripts already in the clone'
   assert_no_entry_temps
 }
 test_readme_rootfs_sudo_flow() { assert_readme_entry_flow Linux 1000 -v4; }
@@ -714,7 +724,21 @@ mkdir -p "$REPO_ROOT/artifacts/test-runs"
 RUN_DIR=$(mktemp -d "$REPO_ROOT/artifacts/test-runs/entry-and-args.XXXXXX")
 mkdir -p "$RUN_DIR/bin"
 
-# 外部网络、提权和包安装全部由可控命令桩接管。
+# 外部网络、Git 克隆、提权和包安装全部由可控命令桩接管。
+cat > "$RUN_DIR/bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" > "$R1_CASE_DIR/git.args"
+[ "$#" -eq 6 ] && [ "$1" = clone ] && [ "$2" = --depth ] && [ "$3" = 1 ] &&
+  [ "$4" = --branch ] && [ "$5" = main ] &&
+  [ "$6" = https://github.com/bobvhfhh/TcpQuality.git ] || exit 90
+[ ! -e TcpQuality ] || exit 128
+[ "${R1_GIT_EXIT:-0}" -eq 0 ] || exit "$R1_GIT_EXIT"
+mkdir TcpQuality
+cp "$R1_CASE_DIR/entry/runTcpQuality.sh" TcpQuality/runTcpQuality.sh
+cp "$R1_CASE_DIR/download/core.sh" TcpQuality/runTcpQuality-core.sh
+cp "$R1_CASE_DIR/download/rootfs.sh" TcpQuality/runTcpQuality-rootfs.sh
+EOF
 cat > "$RUN_DIR/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -808,10 +832,8 @@ tests=(
   test_nix_stream_valid_download_preserves_arguments
   test_rootfs_target_rejects_empty test_rootfs_target_rejects_invalid_syntax
   test_rootfs_valid_target_preserves_arguments
-  test_readme_download_http_failure test_readme_download_partial_failure
-  test_readme_download_empty_response test_readme_download_invalid_syntax
-  test_readme_help_uses_configured_remote_core
-  test_readme_rootfs_help_uses_configured_remote_runner
+  test_readme_clone_failure_stops_execution test_readme_existing_directory_stops_execution
+  test_readme_help_uses_cloned_core test_readme_rootfs_help_uses_cloned_runner
   test_rootfs_help_uses_local_runner test_rootfs_help_download_failure_cleans_up
   test_rootfs_help_runner_failure_cleans_up
   test_rootfs_help_rejects_empty_runner test_rootfs_help_rejects_invalid_runner_before_execution
