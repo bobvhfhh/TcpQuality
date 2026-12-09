@@ -4,6 +4,7 @@ set -euo pipefail
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 CORE_SOURCE=${R6_CORE_SOURCE:-$REPO_ROOT/runTcpQuality-core.sh}
+ROOTFS_SOURCE=${R6_ROOTFS_SOURCE:-$REPO_ROOT/runTcpQuality-rootfs.sh}
 CI_SOURCE="$REPO_ROOT/.github/workflows/rootfs-ci.yml"
 RELEASE_SOURCE="$REPO_ROOT/.github/workflows/rootfs-release.yml"
 
@@ -267,7 +268,7 @@ test_bash50_main_tracks_completed_worker() { assert_old_bash_main_reports_worker
 test_bash42_main_tracks_completed_worker() { assert_old_bash_main_reports_worker_failure 4.2; }
 
 test_rootfs_forwards_international_tuning() {
-  local source="$REPO_ROOT/runTcpQuality-rootfs.sh"
+  local source="$ROOTFS_SOURCE"
   mkdir "$R6_CASE_DIR/bin"
   cat > "$R6_CASE_DIR/bin/chroot" <<'EOF'
 #!/usr/bin/env bash
@@ -319,14 +320,37 @@ EOF
 
 test_rootfs_defaults_to_main_release_channel() {
   unset TCPQUALITY_ROOTFS_RELEASE_TAG TCPQUALITY_RAW_BASE
-  source <(sed '/^usage() {/,${d;}' "$REPO_ROOT/runTcpQuality-rootfs.sh")
+  source <(sed '/^usage() {/,${d;}' "$ROOTFS_SOURCE")
   assert_equal "$ROOTFS_RELEASE_TAG" v1.latest
-  assert_equal "$TCPQUALITY_RAW_BASE" https://raw.githubusercontent.com/ibsgss/TcpQuality/main
+  assert_equal "$TCPQUALITY_RAW_BASE" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main
 }
 test_rootfs_preserves_explicit_release_channel() {
   export TCPQUALITY_ROOTFS_RELEASE_TAG=v1.00050
-  source <(sed '/^usage() {/,${d;}' "$REPO_ROOT/runTcpQuality-rootfs.sh")
+  source <(sed '/^usage() {/,${d;}' "$ROOTFS_SOURCE")
   assert_equal "$ROOTFS_RELEASE_TAG" v1.00050
+}
+test_rootfs_asset_fallback_uses_fork_source() {
+  source <(sed -n '/^resolve_tcpquality_asset() {/,/^}/p' "$ROOTFS_SOURCE")
+  SCRIPT_DIR="$R6_CASE_DIR/no-local-assets"
+  TCPQUALITY_RAW_BASE=https://unavailable.example/main
+  unset TCPQUALITY_ASSET_BASE TCPQUALITY_TCP_INFO_SOURCE
+  curl() {
+    local url output
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) output="$2"; shift 2 ;;
+        https://*) url="$1"; shift ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\n' "$url" >> "$R6_CASE_DIR/asset.urls"
+    [ "$url" = https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/tcpquality-tcpinfo.c ] || return 22
+    cp "$REPO_ROOT/tcpquality-tcpinfo.c" "$output"
+  }
+  local asset
+  asset=$(resolve_tcpquality_asset TCPQUALITY_TCP_INFO_SOURCE tcpquality-tcpinfo.c "$R6_CASE_DIR/tcpinfo.c")
+  cmp "$REPO_ROOT/tcpquality-tcpinfo.c" "$asset" || fail 'asset download did not preserve fork source'
+  assert_equal "$(cat "$R6_CASE_DIR/asset.urls")" $'https://unavailable.example/main/tcpquality-tcpinfo.c\nhttps://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/tcpquality-tcpinfo.c'
 }
 test_beta_selects_beta_release_channel() {
   unset TCPQUALITY_ROOTFS_RELEASE_TAG TCPQUALITY_RAW_BASE
@@ -394,6 +418,7 @@ tests=(
   test_bash50_main_tracks_completed_worker test_bash42_main_tracks_completed_worker
   test_rootfs_forwards_international_tuning test_nix_sudo_forwards_international_tuning
   test_rootfs_defaults_to_main_release_channel
+  test_rootfs_asset_fallback_uses_fork_source
   test_rootfs_preserves_explicit_release_channel test_beta_selects_beta_release_channel
   test_trace_counts_unique_ranges test_trace_failure_falls_back
 )
@@ -403,7 +428,7 @@ for test_name in "${tests[@]}"; do
   case_dir="$RUN_DIR/$test_name"
   mkdir -p "$case_dir/tmp"
   if timeout 30 env -i \
-    PATH="$PATH" HOME="${HOME:-}" TMPDIR="$case_dir/tmp" R6_CASE_DIR="$case_dir" R6_CORE_SOURCE="$CORE_SOURCE" \
+    PATH="$PATH" HOME="${HOME:-}" TMPDIR="$case_dir/tmp" R6_CASE_DIR="$case_dir" R6_CORE_SOURCE="$CORE_SOURCE" R6_ROOTFS_SOURCE="$ROOTFS_SOURCE" \
     LANG=C.UTF-8 LC_ALL=C.UTF-8 SYSTEMROOT="${SYSTEMROOT:-}" WINDIR="${WINDIR:-}" \
     bash "$0" --case "$test_name" > "$case_dir/output.log" 2>&1; then
     printf 'PASS %s\n' "$test_name"

@@ -2,6 +2,8 @@
 
 TCP 质量检测脚本，默认检测全国三网运营商节点。
 
+本仓库复刻自 [ningyvu/TcpQuality](https://github.com/ningyvu/TcpQuality)，原始项目为 [ibsgss/TcpQuality](https://github.com/ibsgss/TcpQuality)。本分支在上游基础上改进输入校验、失败处理、结果保存和回归测试。
+
 ## 快速运行
 
 ```bash
@@ -19,18 +21,19 @@ TCP 质量检测脚本，默认检测全国三网运营商节点。
 
 需要指定检测参数时，将参数加在 `TCPQUALITY_RAW_BASE="$raw_base" bash "$entry_script"` 后，例如 `--help` 或 `-v4 --intl`。入口脚本下载完成后才会执行，下载失败或中途断开会返回非零状态并清理临时文件。
 
-探测节点与单线程测速继续使用上游配置。在线报告由本分支提交至 `tcpquality.org`。
-持有报告链接的人可以查看其中的测速结果。可用 `TCPQUALITY_REPORT_API` 覆盖上传地址。
+入口、core 和缺失的辅助源码默认从本仓库 `bobvhfhh/TcpQuality/main` 下载；可用 `TCPQUALITY_RAW_BASE` 指定其他源码地址。探测节点与线路数据继续使用上游 `tcpquality.ibsgss.uk` 服务，可用 `GET_NODES_URL` 和 `TCPQUALITY_ROUTE_ASN_API` 覆盖。在线报告默认提交至 `tcpquality.org`，可用 `TCPQUALITY_REPORT_API` 覆盖上传地址；持有报告链接的人可以查看其中的测速结果。
 
 ## 支持参数
 
-默认入口先进入临时 Debian rootfs，使用 `v1.latest` 稳定通道；beta 入口选择 `v1beta.latest`。可用 `TCPQUALITY_ROOTFS_RELEASE_TAG` 指定通道或不可变版本，用 `TCPQUALITY_ROOTFS_GITHUB_REPOSITORY` 指定 rootfs Release 仓库（默认 `ibsgss/TcpQuality`）。以下入口参数由 `runTcpQuality.sh` 处理：
+Linux 默认入口先进入临时 Debian rootfs，需要 root 或 sudo；非 Linux 会直接运行宿主 core。使用 `--no-rootfs` 可选择宿主模式。预构建 rootfs 来自上游 `ibsgss/TcpQuality` 的 `v1.latest` 稳定通道，可用 `TCPQUALITY_ROOTFS_RELEASE_TAG` 指定通道或不可变版本，用 `TCPQUALITY_ROOTFS_GITHUB_REPOSITORY` 指定其他 rootfs Release 仓库。
+
+`runTcpQuality-beta.sh` 保留为上游 beta 入口，下载并运行 `ibsgss/TcpQuality/v1beta` 的代码，选择 `v1beta.latest` rootfs。本仓库当前使用 `main` 分支提供上述修复。以下入口参数由 `runTcpQuality.sh` 处理：
 
 - `--no-rootfs`：直接在宿主环境运行检测 core。
 - `--rootfs-distro NAME`：选择 `debian` 或 `alpine`，默认 `debian`。
 - `--debug-rootfs`：保留本次临时 rootfs，便于调试。
 - `--allow-speedtest-staged`：保留的 rootfs 透传选项；当前 core 不提供三段限速测速，普通单线程测速使用 curl，不修改 qdisc/ifb。
-- `--rootfs-help`：显示 rootfs 运行器帮助。
+- `--rootfs-help`：显示 rootfs 运行器帮助；缺少本地运行器时从配置的源码地址下载，校验非空与 Bash 语法后运行，无需提权。
 
 rootfs 运行结束后会将 CSV、日志和诊断产物移到输出目录；创建目录或移动文件失败时，会打印并保留含原始产物的临时目录，重试保存成功后再删除。保存失败不会改变检测进程的退出码。收到 TERM 时，运行器会终止 guest 并执行清理。
 
@@ -94,7 +97,7 @@ bash tests/test-ci-and-portability.sh
 bash tests/test-tcpinfo.sh
 ```
 
-测试记录保存在仓库内的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测及国际互联/测速测试默认使用 `artifacts/tmp/test-runs/`。
+测试记录保存在已加入 Git 忽略规则的 `artifacts/`；各脚本末尾输出的 `Artifacts` 路径指向本次用例的日志和命令桩记录。核心探测及国际互联/测速测试默认使用 `artifacts/tmp/test-runs/`。
 
 `test-ci-and-portability.sh` 在本机 Bash 中模拟旧版本的分支选择；`test-tcpinfo.sh` 需要 Linux 和 GCC 12 及以上，编译并装载真实 preload 库，通过系统调用桩检查完整/短 TCP_INFO 回复与失败处理；非 Linux 或没有 GCC 时显示 `SKIP`。旧内核未返回的 TCP_INFO 尾部字段按零处理。
 
@@ -102,9 +105,9 @@ CI 在 `main`、`v1beta` 的 push 和 PR 上检查所有生产/测试 Shell 脚�
 
 ## 许可证
 
-本项目原创代码采用 GPL-3.0-only，详见 [LICENSE](LICENSE)。预构建 rootfs 中的 Debian 软件包、NextTrace/nexttrace-tiny 等第三方组件仍按各自许可证授权；再分发时须遵守其许可条款。
+本仓库基于 `ibsgss/TcpQuality` 经 `ningyvu/TcpQuality` 修改，按 GPL-3.0-only 授权，详见 [LICENSE](LICENSE)。上游代码版权归原作者及贡献者。预构建 rootfs 中的 Debian 软件包、NextTrace/nexttrace-tiny 等第三方组件仍按各自许可证授权；再分发时须遵守其许可条款。
 
-## Star History
+## 上游项目 Star History
 
 <a href="https://www.star-history.com/?repos=ibsgss%2FTcpQuality&type=date&legend=top-left">
  <picture>

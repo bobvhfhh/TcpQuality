@@ -3,6 +3,7 @@ AGENTS.md
 worker/
 
 # Local reports and editor metadata
+artifacts/
 *.svg
 .DS_Store
 NodeQualityResult.md

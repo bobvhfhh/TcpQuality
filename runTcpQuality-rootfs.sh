@@ -25,7 +25,7 @@ ROOTFS_IBSGSS_BASE="${TCPQUALITY_ROOTFS_IBSGSS_BASE:-https://tcpquality.ibsgss.u
 if [ -z "${TCPQUALITY_RAW_BASE:-}" ]; then
   case "$ROOTFS_RELEASE_TAG" in
     v1beta|v1beta.latest) TCPQUALITY_RAW_BASE="https://raw.githubusercontent.com/ibsgss/TcpQuality/v1beta" ;;
-    *) TCPQUALITY_RAW_BASE="https://raw.githubusercontent.com/ibsgss/TcpQuality/main" ;;
+    *) TCPQUALITY_RAW_BASE="https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main" ;;
   esac
 fi
 TCPQUALITY_TCP_INFO_SOURCE="${TCPQUALITY_TCP_INFO_SOURCE:-}"
@@ -1066,7 +1066,7 @@ resolve_tcpquality_asset() {
   fi
   raw_base="${TCPQUALITY_RAW_BASE:-}"
   [ -n "$raw_base" ] && raw_bases+=("${raw_base%/}")
-  upstream_base="${TCPQUALITY_ASSET_BASE:-https://raw.githubusercontent.com/ibsgss/TcpQuality/main}"
+  upstream_base="${TCPQUALITY_ASSET_BASE:-https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main}"
   if [ -n "$upstream_base" ] && [ "${upstream_base%/}" != "${raw_base%/}" ]; then
     raw_bases+=("${upstream_base%/}")
   fi

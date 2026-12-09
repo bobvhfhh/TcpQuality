@@ -44,10 +44,10 @@ bootstrap_nixos_environment() {
   if [ -f "$0" ]; then
     cat "$0" > "$temp_script"
   else
-    raw_base="${TCPQUALITY_RAW_BASE:-https://raw.githubusercontent.com/ningyvu/TcpQuality/main}"
+    raw_base="${TCPQUALITY_RAW_BASE:-https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main}"
     case "$raw_base" in
       http://*|https://*) ;;
-      *) raw_base=https://raw.githubusercontent.com/ningyvu/TcpQuality/main ;;
+      *) raw_base=https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main ;;
     esac
     if ! command -v curl >/dev/null 2>&1; then
       echo '[X] NixOS 流式入口需要 curl 下载完整 core 脚本。' >&2

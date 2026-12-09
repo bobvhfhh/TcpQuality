@@ -4,6 +4,7 @@ set -euo pipefail
 
 REPO_ROOT=${R1_REPO_ROOT:-$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
 CORE_SOURCE=${R1_CORE_SOURCE:-$REPO_ROOT/runTcpQuality-core.sh}
+ENTRY_SOURCE=${R1_ENTRY_SOURCE:-$REPO_ROOT/runTcpQuality.sh}
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 assert_equal() { [ "$1" = "$2" ] || fail "expected <$2>, got <$1>"; }
@@ -15,7 +16,7 @@ load_core() {
 
 prepare_entry() {
   mkdir -p "$R1_CASE_DIR/entry" "$R1_CASE_DIR/download"
-  cp "$REPO_ROOT/runTcpQuality.sh" "$R1_CASE_DIR/entry/runTcpQuality.sh"
+  cp "$ENTRY_SOURCE" "$R1_CASE_DIR/entry/runTcpQuality.sh"
   cat > "$R1_CASE_DIR/download/core.sh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$R1_CASE_DIR/core.args"
@@ -205,6 +206,56 @@ test_readme_help_uses_configured_remote_core() {
   [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README help requested elevation'
   assert_no_entry_temps
 }
+test_readme_rootfs_help_uses_configured_remote_runner() {
+  prepare_readme_quick_start
+  cp "$REPO_ROOT/runTcpQuality-rootfs.sh" "$R1_CASE_DIR/download/rootfs.sh"
+  (cd "$REPO_ROOT" && bash "$R1_CASE_DIR/quick-start.sh" --rootfs-help) > "$R1_CASE_DIR/rootfs-help.out"
+  grep -q -- '--distro debian|alpine' "$R1_CASE_DIR/rootfs-help.out" || fail 'README rootfs help did not run the downloaded rootfs runner'
+  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" $'https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality.sh\nhttps://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-rootfs.sh'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'README rootfs help requested elevation'
+  assert_no_entry_temps
+}
+test_rootfs_help_uses_local_runner() {
+  prepare_entry
+  cp "$REPO_ROOT/runTcpQuality-rootfs.sh" "$R1_CASE_DIR/entry/runTcpQuality-rootfs.sh"
+  bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-help > "$R1_CASE_DIR/help.out"
+  grep -q -- '--distro debian|alpine' "$R1_CASE_DIR/help.out" || fail 'local rootfs help was not displayed'
+  [ ! -s "$R1_CASE_DIR/curl.urls" ] || fail 'local rootfs help downloaded scripts'
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'local rootfs help requested elevation'
+}
+test_rootfs_help_download_failure_cleans_up() {
+  prepare_entry
+  local status=0
+  R1_CURL_EXIT=22 bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-help || status=$?
+  assert_equal "$status" 22
+  [ ! -s "$R1_CASE_DIR/sudo.args" ] || fail 'failed rootfs help requested elevation'
+  assert_no_entry_temps
+}
+test_rootfs_help_runner_failure_cleans_up() {
+  prepare_entry
+  local status=0
+  R1_CORE_EXIT=17 bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-help || status=$?
+  assert_equal "$status" 17
+  assert_equal "$(cat "$R1_CASE_DIR/rootfs.args")" --help
+  assert_no_entry_temps
+}
+test_rootfs_help_rejects_empty_runner() {
+  prepare_entry
+  : > "$R1_CASE_DIR/download/rootfs.sh"
+  local status=0
+  bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-help > "$R1_CASE_DIR/help.out" 2>&1 || status=$?
+  assert_equal "$status" 1
+  assert_no_entry_temps
+}
+test_rootfs_help_rejects_invalid_runner_before_execution() {
+  prepare_entry
+  printf ': > "$R1_CASE_DIR/partial.executed"\nif then\n' > "$R1_CASE_DIR/download/rootfs.sh"
+  local status=0
+  bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --rootfs-help > "$R1_CASE_DIR/help.out" 2>&1 || status=$?
+  assert_equal "$status" 2
+  [ ! -f "$R1_CASE_DIR/partial.executed" ] || fail 'rootfs help executed a runner with invalid syntax'
+  assert_no_entry_temps
+}
 
 assert_readme_entry_flow() {
   local system="$1" uid="$2" status=0
@@ -277,7 +328,15 @@ test_entry_distro_rejected() {
 test_entry_raw_base_fallback() {
   prepare_entry
   TCPQUALITY_RAW_BASE=file:///invalid bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --no-rootfs
-  assert_equal "$(cat "$R1_CASE_DIR/raw-base")" https://raw.githubusercontent.com/ningyvu/TcpQuality/main
+  assert_equal "$(cat "$R1_CASE_DIR/raw-base")" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main
+}
+test_entry_default_downloads_fork_core() {
+  prepare_entry
+  unset TCPQUALITY_RAW_BASE
+  bash "$R1_CASE_DIR/entry/runTcpQuality.sh" --no-rootfs --count 5
+  assert_equal "$(cat "$R1_CASE_DIR/core.args")" $'--count\n5'
+  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-core.sh
+  assert_no_entry_temps
 }
 test_entry_non_linux_fallback() {
   prepare_entry
@@ -352,6 +411,7 @@ test_nix_streamed_script() {
   fi
   assert_equal "$status" 23
   cmp "$R1_CASE_DIR/download/core.sh" "$R1_CASE_DIR/nix-script" || fail 'streamed Nix bootstrap used an incomplete script'
+  assert_equal "$(cat "$R1_CASE_DIR/curl.urls")" https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main/runTcpQuality-core.sh
 }
 test_nix_sudo_failure_cleanup() {
   local status path
@@ -598,10 +658,15 @@ tests=(
   test_readme_download_http_failure test_readme_download_partial_failure
   test_readme_download_empty_response test_readme_download_invalid_syntax
   test_readme_help_uses_configured_remote_core
+  test_readme_rootfs_help_uses_configured_remote_runner
+  test_rootfs_help_uses_local_runner test_rootfs_help_download_failure_cleans_up
+  test_rootfs_help_runner_failure_cleans_up
+  test_rootfs_help_rejects_empty_runner test_rootfs_help_rejects_invalid_runner_before_execution
   test_readme_rootfs_sudo_flow test_readme_rootfs_root_flow test_readme_no_rootfs_flow test_readme_non_linux_flow
   test_entry_rootfs_cleanup test_sudo_preserves_local_scripts
   test_sudo_process_substitution_cleanup test_sudo_failure_cleanup
   test_entry_help_without_dependencies test_entry_distro_rejected test_entry_raw_base_fallback
+  test_entry_default_downloads_fork_core
   test_entry_non_linux_fallback test_beta_exit_and_cleanup test_nix_failure_cleanup
   test_nix_success_cleanup test_nix_download_failure_cleanup test_nix_streamed_script
   test_nix_sudo_failure_cleanup test_nix_help_skips_bootstrap

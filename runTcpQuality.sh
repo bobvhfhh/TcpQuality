@@ -10,12 +10,12 @@
 
 set -Eeuo pipefail
 
-RAW_BASE="${TCPQUALITY_RAW_BASE:-https://raw.githubusercontent.com/ningyvu/TcpQuality/main}"
+RAW_BASE="${TCPQUALITY_RAW_BASE:-https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main}"
 case "$RAW_BASE" in
   http://*|https://*) ;;
   *)
     echo "[!] TCPQUALITY_RAW_BASE 非法，已回退到项目 GitHub 源" >&2
-    RAW_BASE="https://raw.githubusercontent.com/ningyvu/TcpQuality/main"
+    RAW_BASE="https://raw.githubusercontent.com/bobvhfhh/TcpQuality/main"
     ;;
 esac
 RAW_BASE="${RAW_BASE%/}"
@@ -92,11 +92,17 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --rootfs-help)
-      if [ -f "$LOCAL_ROOTFS" ]; then
-        exec bash "$LOCAL_ROOTFS" --help
+      rootfs_help_runner="$LOCAL_ROOTFS"
+      if [ ! -f "$rootfs_help_runner" ]; then
+        TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tcpquality-entry.XXXXXX")
+        rootfs_help_runner="$TEMP_DIR/runTcpQuality-rootfs.sh"
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+          "$RAW_BASE/runTcpQuality-rootfs.sh" -o "$rootfs_help_runner"
+        [ -s "$rootfs_help_runner" ] || { echo "[X] 下载的 rootfs 运行器为空" >&2; exit 1; }
+        bash -n "$rootfs_help_runner"
       fi
-      usage
-      exit 0
+      bash "$rootfs_help_runner" --help
+      exit $?
       ;;
     -h|--help)
       CORE_ARGS+=("--help")
